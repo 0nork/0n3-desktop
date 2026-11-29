@@ -15,11 +15,11 @@
 import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, screen, nativeImage } from 'electron';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync, unlinkSync, readFileSync, copyFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync, unlinkSync, readFileSync, copyFileSync, statSync, watch, utimesSync } from 'node:fs';
 import { join, dirname, basename, extname, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
-import { TermSession, WORKSPACE, setAiContext } from './term-session.mjs';
+import { TermSession, TermLog, WORKSPACE, setAiContext } from './term-session.mjs';
 import * as ai from './ai-setup.mjs';
 import * as updater from './updater.mjs';
 
@@ -55,18 +55,48 @@ function writeShim() {
 
 // ── the desk agent, as a child of this app ───────────────────────────────────
 let agent = null; let agentState = 'stopped'; let restartT = 0; let backoff = 5_000;
+/**
+ * ONE HELPER PER COMPUTER (2026-11-29, Mike agreed). The background helper (0n3-desk, started at login, self-updating) is
+ * the worker: it keeps going when this window is closed. It writes ~/.0n/desk/helper.json every 30 s; while that is fresh
+ * and its process is alive, this app is the window onto it and starts no helper of its own. Measured before: both ran,
+ * each took three compute jobs, and six 4-hour ATLO solvers starved everything else. If the background helper is gone,
+ * this app works the jobs itself until it is back (checked every minute), so a job never waits for nobody.
+ */
+const HELPER_ALIVE = join(os.homedir(), '.0n', 'desk', 'helper.json');
+function backgroundHelper() {
+  try {
+    const h = JSON.parse(readFileSync(HELPER_ALIVE, 'utf8'));
+    if (Date.now() - Date.parse(h.at) > 120_000) return null;
+    try { process.kill(h.pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; }
+    return h;
+  } catch { return null; }
+}
+let helperT = null;
+function watchHelper() {
+  if (helperT) return;
+  helperT = setInterval(() => {
+    const h = backgroundHelper();
+    if (h && agent) { log(`background helper ${h.version} (pid ${h.pid}) is running: stopping this app's own helper`); clearTimeout(restartT); agent.kill(); agent = null; agentState = 'background'; refreshTray(); }
+    else if (h && agentState !== 'background') { agentState = 'background'; refreshTray(); }
+    else if (!h && !agent && agentState === 'background') { log('background helper gone: this app takes the jobs until it is back'); startAgent(); }
+  }, 60_000);
+}
 async function startAgent() {
   if (process.env.ON3_NO_AGENT) { agentState = 'stopped'; return; } // proof runs on a machine whose desk is already working: never a second helper
+  watchHelper();
+  const bg = backgroundHelper();
+  if (bg) { agentState = 'background'; refreshTray(); log(`background helper ${bg.version} (pid ${bg.pid}) does the jobs; not starting a second one`); return; }
   const { loadConfig } = await deskAgent();
   if (!loadConfig()?.token) { agentState = 'not signed in'; refreshTray(); return; }
   if (agent) return;
   const shim = writeShim();
-  agent = spawn(process.execPath, [RUNNER], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ON3_DESK_PKG: PKG, ON3_DESK_BIN: shim, ON3_URL: ON3 }, stdio: ['ignore', 'pipe', 'pipe'] });
+  agent = spawn(process.execPath, [RUNNER], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ON3_DESK_EMBEDDED: '1', ON3_DESK_PKG: PKG, ON3_DESK_BIN: shim, ON3_URL: ON3 }, stdio: ['ignore', 'pipe', 'pipe'] });
   agentState = 'running'; refreshTray(); log(`agent start pid ${agent.pid}`);
   agent.stdout.on('data', (d) => log(`agent: ${String(d).trim()}`)); agent.stderr.on('data', (d) => log(`agent! ${String(d).trim()}`));
   agent.on('exit', (code) => {
     log(`agent exit ${code}`); agent = null;
     if (code === 3) { agentState = 'not signed in'; refreshTray(); return; } // the runner found no config
+    if (agentState === 'background') return; // stopped on purpose: the background helper has the jobs
     agentState = 'restarting'; refreshTray();
     clearTimeout(restartT); restartT = setTimeout(() => { backoff = Math.min(backoff * 2, 120_000); startAgent(); }, backoff);
   });
@@ -203,8 +233,67 @@ function startLoopback() {
 let bubble = null; let panel = null; let tray = null;
 // THE TERMINAL (2026-11-24): the panel opens on app.html — this app's own terminal, one live Claude session (term-session.mjs).
 // The 0n3.app chat (jobs, the phone, alerts) is one tab away; the panel loads it and comes back with on3desktop.terminal().
-const sendTerm = (o) => { if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('term:event', o); };
+// Every transcript event is also kept here (TermLog), so the window can draw the conversation again after it reloads.
+const termLog = new TermLog();
+const sendTerm = (o) => { termLog.add(o); if (o?.t === 'done' || o?.t === 'shelldone' || o?.t === 'exit') setTimeout(() => liveRestartIfWanted(), 400); if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('term:event', o); };
 const term = new TermSession(sendTerm);
+
+// ── THE CONVERSATION SURVIVES A RESTART (2026-11-25) ──────────────────────────────────────────────────────────────────
+// Before the app restarts itself (Update now, or a live edit of its own code) it writes what is on the screen and which
+// Claude session it was; the next start reads it once, within ten minutes, and the terminal carries on where it was.
+const RESUME_FILE = process.env.ON3_RESUME_FILE || join(HOME, '.0n', 'desk', 'resume.json');
+function saveResume(note) {
+  try { mkdirSync(dirname(RESUME_FILE), { recursive: true }); writeFileSync(RESUME_FILE, JSON.stringify({ at: Date.now(), term: term.snapshot(), events: termLog.all({ closeOpen: true }), note: note || null, panel: !!(panel && panel.isVisible()) }), { mode: 0o600 }); return true; }
+  catch (e) { log(`resume not saved: ${e.message}`); return false; }
+}
+let resumed = null;
+function takeResume() {
+  try {
+    const o = JSON.parse(readFileSync(RESUME_FILE, 'utf8')); try { unlinkSync(RESUME_FILE); } catch { /* */ }
+    if (!o || Date.now() - Number(o.at || 0) > 10 * 60_000) return null;
+    termLog.load(o.events); term.restore(o.term); if (o.note) termLog.add({ t: 'note', s: String(o.note).slice(0, 400) });
+    log(`resumed the conversation${o.term?.sid ? ` ${o.term.sid}` : ''} (${termLog.list.length} lines on screen)`);
+    return (resumed = o);
+  } catch { return null; }
+}
+
+// ── LIVE EDIT (2026-11-25, Mike: "change the code of the app I am seeing in front of me so I can see … live") ───────────
+// Only when the app is run from its source folder (`npm run live`), never in the downloaded app. A change to what the
+// window shows (app.html, app.js, looks.js, bubble.html, assets) reloads that window at once. A change to the app's own
+// engine (main.js, the terminal, the AI setup) needs the app to start again: it waits until nothing is running in the
+// terminal, checks the changed files really parse, then restarts and the conversation carries over.
+const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE;
+const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
+const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'agent-runner.mjs', 'package.json']);
+let liveT = 0; const liveChanged = new Set(); const liveEngine = new Set(); let liveBusy = false;
+const parses = (file) => new Promise((ok) => { if (!/\.(m?js|cjs)$/.test(file)) return ok(file.endsWith('.json') ? (() => { try { JSON.parse(readFileSync(join(HERE, file), 'utf8')); return null; } catch (e) { return e.message; } })() : null); execFile(process.execPath, ['--check', join(HERE, file)], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 20_000 }, (err, _o, stderr) => ok(err ? String(stderr || err.message).trim().split('\n').slice(0, 6).join('\n') : null)); });
+async function liveRestartIfWanted() {
+  if (!LIVE || !liveEngine.size || liveBusy || !term.idle || updBusy) return;
+  liveBusy = true;
+  try {
+    const files = [...liveEngine];
+    for (const f of files) { const bad = await parses(f); if (bad) { liveEngine.clear(); log(`live: ${f} does not parse, not restarting: ${bad}`); sendTerm({ t: 'note', bad: true, s: `Live edit: ${f} has a mistake in it, so 0n3 did not restart.\n${bad}` }); return; } }
+    if (!term.idle) return; // something started while the files were being checked: after that turn
+    log(`live: restarting for ${files.join(', ')}`);
+    saveResume(`0n3 restarted with the new code (${files.join(', ')}). The conversation carried over.`);
+    app.relaunch({ args: [...process.argv.slice(1).filter((a) => String(a).startsWith('--')), HERE] }); app.quit();
+  } finally { liveBusy = false; }
+}
+function startLive() {
+  if (!LIVE) return;
+  const hit = (name) => {
+    const f = String(name || '').replace(/\\/g, '/'); if (!f || f.startsWith('node_modules') || f.startsWith('dist') || f.startsWith('.git') || f.startsWith('test/')) return;
+    liveChanged.add(f); clearTimeout(liveT);
+    liveT = setTimeout(() => {
+      const list = [...liveChanged]; liveChanged.clear();
+      const engine = list.filter((x) => ENGINE_FILES.has(x)); const assets = list.some((x) => x.startsWith('assets/'));
+      if (engine.length) { engine.forEach((x) => liveEngine.add(x)); log(`live: ${engine.join(', ')} changed, restart when the terminal is idle`); liveRestartIfWanted(); return; }
+      if ((assets || list.some((x) => PAGE_FILES.has(x))) && panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) { log(`live: reloaded the window for ${list.join(', ')}`); panel.webContents.reloadIgnoringCache(); }
+      if ((assets || list.some((x) => BUBBLE_FILES.has(x))) && bubble && !bubble.isDestroyed()) bubble.webContents.reloadIgnoringCache();
+    }, 180);
+  };
+  try { watch(HERE, { recursive: true }, (_ev, name) => hit(name)); log(`live edit on: ${HERE}`); } catch (e) { log(`live edit could not watch ${HERE}: ${e.message}`); }
+}
 const isAppUrl = (u) => { try { return new URL(u).protocol === 'file:' && decodeURIComponent(new URL(u).pathname).endsWith('/app.html'); } catch { return false; } };
 const fromApp = (e) => e.sender === panel?.webContents && isAppUrl(e.senderFrame?.url || e.sender.getURL());
 const fromOurPage = (e) => { try { return new URL(e.senderFrame?.url || e.sender.getURL()).origin === new URL(ON3).origin || e.sender === bubble?.webContents || fromApp(e); } catch { return false; } };
@@ -268,7 +357,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── UPDATE NOW (0.7.0, updater.mjs) ───────────────────────────────────────────────────────────────────────────────────
 let upd = { available: false, current: app.getVersion() }; let updBusy = false;
-const updView = () => ({ ...upd, current: app.getVersion(), busy: updBusy });
+const updView = () => ({ ...upd, current: app.getVersion(), busy: updBusy, live: LIVE ? HERE.replace(HOME, '~') : null });
 const updSay = (o) => { try { if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('app:update', o); } catch { /* closing */ } };
 async function checkForUpdate() {
   if (updBusy) return updView();
@@ -289,6 +378,7 @@ async function installUpdate() {
     const file = await updater.download(upd.asset, tmp, ({ pct, got, total }) => updSay({ t: 'progress', pct: Math.round(pct * 0.9), text: `Downloading 0n3 ${upd.version}… ${pct}%${total ? ` of ${Math.round(total / 1048576)} MB` : ''}`, got }));
     updSay({ t: 'progress', pct: 93, text: 'Installing…' });
     const r = await updater.install({ file, version: upd.version, target, tmp });
+    saveResume(`0n3 was updated to ${upd.version}. The conversation carried over.`);
     log(`update ${upd.version}: ${r.restart} started; quitting`);
     updSay({ t: 'progress', pct: 100, text: 'Installed. 0n3 is restarting…', done: true });
     setTimeout(() => app.quit(), 900);
@@ -329,7 +419,7 @@ function togglePanel(force) {
 
 function refreshTray() {
   if (!tray) return;
-  const label = agentState === 'running' ? 'Your AI is running on this computer' : agentState === 'not signed in' ? 'Open the chat to sign this computer in' : agentState === 'restarting' ? 'Your AI stopped — restarting' : 'Your AI is stopped';
+  const label = agentState === 'running' ? 'Your AI is running on this computer' : agentState === 'background' ? 'Your computer is connected (background helper)' : agentState === 'not signed in' ? 'Open the chat to sign this computer in' : agentState === 'restarting' ? 'Your AI stopped — restarting' : 'Your AI is stopped';
   tray.setToolTip(`0n3 — ${label}`);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label, enabled: false },
@@ -395,6 +485,7 @@ ipcMain.handle('update:state', (e) => (fromApp(e) ? updView() : null));
 ipcMain.handle('update:check', (e) => (fromApp(e) ? checkForUpdate() : null));
 ipcMain.handle('update:install', (e) => (fromApp(e) ? installUpdate() : null));
 ipcMain.handle('term:info', (e) => (fromApp(e) ? term.info() : null));
+ipcMain.handle('term:replay', (e) => (fromApp(e) ? termLog.all({ closeOpen: term.idle }) : []));
 ipcMain.handle('term:send', (e, text) => (fromApp(e) ? term.send(String(text || '').slice(0, 20000)) : false));
 ipcMain.handle('term:stop', (e) => (fromApp(e) ? term.stop() : false));
 ipcMain.handle('term:engine', (e, name) => (fromApp(e) ? term.setEngine(String(name || '')) : null));
@@ -435,7 +526,9 @@ app.whenReady().then(async () => {
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.exit(0); return;
   }
-  await makeSplash();
+  // back from a restart of its own (an update, a live edit): no start screen, no waiting, straight back to the conversation
+  const back = (process.env.ON3_LOOK_SHOT || process.env.ON3_TERM_SHOT) && !process.env.ON3_RESUME_FILE ? null : takeResume();
+  if (!back) await makeSplash();
   const step = (pct, text) => splashSay({ title, version: `v${version}`, pct, text });
   step(10, fresh ? 'Setting up the 0n3 command…' : 'Getting things ready…');
   tray = new Tray(nativeImage.createFromPath(join(HERE, 'assets', 'tray.png')));
@@ -451,14 +544,16 @@ app.whenReady().then(async () => {
   await startAgent();
   setTimeout(() => provision('start'), 4000);
   step(82, 'Checking for a newer version…');
-  await Promise.race([checkForUpdate(), pause(5000)]);
+  if (back) checkForUpdate().catch(() => {}); else await Promise.race([checkForUpdate(), pause(5000)]);
   setInterval(() => checkForUpdate().catch(() => {}), 6 * 60 * 60 * 1000); // and again every six hours while the app stays open
-  await pause(Math.max(0, 1800 - (Date.now() - t0))); // long enough to be read, never longer than the work plus this
+  if (!back) await pause(Math.max(0, 1800 - (Date.now() - t0))); // long enough to be read, never longer than the work plus this
   splashSay({ title, version: `v${version}`, pct: 100, text: upd.available ? `Ready. Version ${upd.version} is available.` : 'Ready', done: true });
-  await pause(650);
+  if (!back) await pause(650);
   try { mkdirSync(dirname(VERSION_FILE), { recursive: true }); writeFileSync(VERSION_FILE, version); } catch (e) { log(`version file: ${e.message}`); }
   if (splash && !splash.isDestroyed()) splash.close();
   makeBubble();
+  startLive();
+  if (back && back.panel !== false) setTimeout(() => togglePanel(true), 250);
   // first run: open the chat so the person signs in and this computer becomes their desk
   if (agentState === 'not signed in') setTimeout(() => togglePanel(true), 800);
   // ON3_LOOK_SHOT=<dir>: prove the look — the terminal with a sample conversation, Settings, then every theme and the
@@ -483,6 +578,25 @@ app.whenReady().then(async () => {
       }
       const seen = await js("({ saved: localStorage.getItem('0n3.look'), neon: getComputedStyle(document.documentElement).getPropertyValue('--neon') })");
       writeFileSync(join(dir, 'look.json'), JSON.stringify({ lists, look, file: readFileSync(LOOK_FILE, 'utf8'), seen, bubbleIcon: await bubble.webContents.executeJavaScript("document.getElementById('btn').dataset.icon") }, null, 2));
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    app.quit();
+  }, 1500);
+  // ON3_LIVE_SHOT=<dir>: prove live edit from a script, sending nothing to any AI. Start it with a resume file: (1) the kept
+  // conversation is on the screen, (2) touching app.js reloads the window and the conversation is still there, (3) touching
+  // main.js restarts the app and the conversation is there again. Use ON3_RESUME_FILE, ON3_LOOK_FILE, ON3_NO_AGENT=1 and
+  // --user-data-dir=<tmp> so nothing of the person's is touched and the installed app keeps running.
+  if (process.env.ON3_LIVE_SHOT) setTimeout(async () => {
+    const dir = process.env.ON3_LIVE_SHOT; mkdirSync(dir, { recursive: true });
+    const js = (c) => panel.webContents.executeJavaScript(c); const text = () => js("document.getElementById('log').innerText");
+    const shot = async (n, extra = {}) => { writeFileSync(join(dir, `${n}.json`), JSON.stringify({ text: await text(), term: term.snapshot(), live: LIVE, ...extra }, null, 2)); writeFileSync(join(dir, `${n}.png`), (await panel.webContents.capturePage()).toPNG()); };
+    try {
+      togglePanel(true); await pause(2200);
+      if (/restarted with the new code/.test(String(back?.note || ''))) { await shot('3-after-restart'); app.quit(); return; }
+      await js('window.__mark = 1; true'); await shot('1-replayed');
+      const now = new Date(); utimesSync(join(HERE, 'app.js'), now, now); await pause(1800);
+      await shot('2-after-reload', { markGone: !(await js('window.__mark || 0')) });
+      utimesSync(join(HERE, 'main.js'), new Date(), new Date()); await pause(12_000);
+      writeFileSync(join(dir, 'error.txt'), 'main.js was touched and the app did not restart within 12 s');
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.quit();
   }, 1500);
