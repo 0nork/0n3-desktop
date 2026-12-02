@@ -72,7 +72,10 @@ function newCard() { card = document.createElement('div'); card.className = 'ai'
 function ensureText() { if (!tx) { tx = document.createElement('div'); tx.className = 'tx'; card.appendChild(tx); raw = ''; } return tx; }
 function busy(on) { $('stop').disabled = !on; $('dot').className = `dot ${on ? 'busy' : 'on'}`; }
 
-T.onEvent((o) => {
+// Until the kept transcript has been drawn (below), events that arrive are already inside it: they are not drawn twice.
+let replayed = false;
+T.onEvent((o) => { if (replayed) onEvent(o); });
+function onEvent(o) {
   const stick = atBottom();
   if (o.t === 'turn') { bubble(o.s, 'me'); newCard(); ensureText().innerHTML = '<span class="cursor"></span>'; busy(true); }
   else if (o.t === 'msg') { if (card && tx && raw) tx = null; }
@@ -85,6 +88,7 @@ T.onEvent((o) => {
   else if (o.t === 'out') { if (!out) { newCard(); out = document.createElement('pre'); out.className = 'out'; card.appendChild(out); } out.textContent += o.s; out.scrollTop = out.scrollHeight; }
   else if (o.t === 'shelldone') { if (card) { const m = document.createElement('div'); m.className = 'meta'; m.textContent = `exit ${o.code} · ${(o.ms / 1000).toFixed(1)}s`; card.appendChild(m); if (out && !out.textContent) out.textContent = '(no output)'; } card = null; out = null; busy(false); }
   else if (o.t === 'error') { if (!card) newCard(); const e = document.createElement('div'); e.className = 'err'; e.textContent = o.s; card.appendChild(e); }
+  else if (o.t === 'note') { clearEmpty(); const d = document.createElement('div'); d.className = o.bad ? 'err' : 'note'; d.textContent = o.s; log.appendChild(d); }
   else if (o.t === 'engine') { T.info().then(paintInfo); }
   else if (o.t === 'info') { paintInfo(o.info); }
   // An AI being set up by the app: its OWN card per AI (two can be in line), plain lines, a clear last line. An answer that
@@ -96,7 +100,7 @@ T.onEvent((o) => {
   else if (o.t === 'reset') { log.innerHTML = '<div class="empty" id="empty"><b>New conversation.</b><br>Ask anything.</div>'; card = null; busy(false); }
   else if (o.t === 'exit') { if (!$('stop').disabled) busy(false); }
   down(stick);
-});
+}
 
 let sending = false;
 function run(text) {
@@ -163,6 +167,10 @@ $('stop').onclick = () => T.stop();
 $('new').onclick = () => T.reset();
 $('cwd').onclick = async () => { const i = await T.pickFolder(); if (i?.cwd) $('cwd').textContent = home(i.cwd, homeDir); };
 $('hide').onclick = () => T.hide();
+// the small bar: – shrinks the window to its top bar, the same button opens it again (main owns the size, see setMini there)
+const showMini = (on) => { document.body.classList.toggle('mini', !!on); $('mini').textContent = on ? '▢' : '–'; $('mini').title = on ? 'Open the full window' : 'Shrink to a small bar'; };
+$('mini').onclick = async () => showMini(await T.mini('toggle'));
+if (T.mini) T.mini('get').then(showMini, () => {});
 
 // ── tabs ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 function show(p) {
@@ -203,6 +211,9 @@ async function whichAis() {
   bubble(['claude', 'codex', 'gemini'].map((k) => `${ENG[k]}: ${i.installed?.[k] ? 'on this computer' : 'not set up yet (click its name above)'}`).join('\n') + `\n0n3 Bot: always available${i.signedIn ? '' : ' once you sign in'}`, 'ai');
 }
 (async () => {
+  // The conversation so far, kept by the app: the window may have been reloaded, or the app restarted with new code.
+  try { for (const o of (await T.replay()) || []) onEvent(o); } catch (e) { /* an older main process: nothing kept */ }
+  replayed = true; down(true);
   let i = await T.info(); homeDir = i.home || '';
   const savedEng = (() => { try { return localStorage.getItem('0n3.engine'); } catch (e) { return null; } })();
   if (savedEng && savedEng !== i.engine && i.installed?.[savedEng]) i = await T.setEngine(savedEng);
@@ -248,7 +259,7 @@ async function setLook(part) {
 }
 function sayVersion(s) {
   if (!s) return;
-  $('ver').textContent = `0n3 ${s.current || ''}`.trim();
+  $('ver').textContent = `0n3 ${s.current || ''}${s.live ? ` · live edit (${s.live})` : ''}`.trim();
   $('verNote').textContent = s.error ? `Could not check for a new version: ${s.error}` : s.available ? `Version ${s.version} is ready. Press Update now at the top.` : 'You have the newest version.';
 }
 function renderSet() {

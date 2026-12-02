@@ -262,7 +262,7 @@ function takeResume() {
 // window shows (app.html, app.js, looks.js, bubble.html, assets) reloads that window at once. A change to the app's own
 // engine (main.js, the terminal, the AI setup) needs the app to start again: it waits until nothing is running in the
 // terminal, checks the changed files really parse, then restarts and the conversation carries over.
-const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE;
+const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT;
 const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
 const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'agent-runner.mjs', 'package.json']);
 let liveT = 0; const liveChanged = new Set(); const liveEngine = new Set(); let liveBusy = false;
@@ -402,14 +402,33 @@ function makePanel() {
   // the panel shows only 0n3 pages; a link elsewhere opens in the person's browser
   panel.webContents.on('will-navigate', (e, url) => { if (isAppUrl(url)) return; if (new URL(url).origin !== new URL(ON3).origin) { e.preventDefault(); shell.openExternal(url); } });
   panel.loadFile(APP);
-  panel.on('closed', () => { panel = null; });
+  panel.on('closed', () => { panel = null; miniFrom = null; });
 }
 function placePanel() {
   if (!panel || !bubble) return;
-  const b = bubble.getBounds(); const d = screen.getDisplayMatching(b).workArea;
-  const x = Math.max(d.x, Math.min(b.x + b.width - PANEL.w, d.x + d.width - PANEL.w));
-  const y = b.y - PANEL.h - 12 >= d.y ? b.y - PANEL.h - 12 : Math.min(b.y + b.height + 12, d.y + d.height - PANEL.h);
+  const b = bubble.getBounds(); const d = screen.getDisplayMatching(b).workArea; const S = miniFrom ? { w: MINI.w, h: MINI.h } : PANEL;
+  const x = Math.max(d.x, Math.min(b.x + b.width - S.w, d.x + d.width - S.w));
+  const y = b.y - S.h - 12 >= d.y ? b.y - S.h - 12 : Math.min(b.y + b.height + 12, d.y + d.height - S.h);
   panel.setPosition(Math.round(x), Math.round(y));
+}
+// THE SMALL BAR (0.10.0): the – button shrinks the window to its top bar (logo, status dot, what it is doing) and leaves it on
+// top, so a long job can be watched without the window covering the screen. The bar keeps the window's bottom-right corner
+// where it was; the same button opens the full window again at the size it had. × still hides everything to the bubble.
+const MINI = { w: 320, h: 46 }; let miniFrom = null;
+function setMini(on) {
+  if (!panel || panel.isDestroyed() || !!on === !!miniFrom) return !!miniFrom;
+  const b = panel.getBounds();
+  if (on) {
+    miniFrom = { width: b.width, height: b.height };
+    panel.setMinimumSize(MINI.w, MINI.h); panel.setResizable(false);
+    panel.setBounds({ x: b.x + b.width - MINI.w, y: b.y + b.height - MINI.h, width: MINI.w, height: MINI.h });
+  } else {
+    const f = miniFrom; miniFrom = null; const d = screen.getDisplayMatching(b).workArea;
+    panel.setResizable(true);
+    panel.setBounds({ x: Math.max(d.x, b.x + b.width - f.width), y: Math.max(d.y, b.y + b.height - f.height), width: f.width, height: f.height });
+    panel.setMinimumSize(340, 420);
+  }
+  return !!miniFrom;
 }
 function togglePanel(force) {
   if (!panel) makePanel();
@@ -452,7 +471,7 @@ function deepLink(url) {
   togglePanel(true);
 }
 // (the start-screen proof run registers nothing: it must not take the 0n3:// links away from the installed app)
-if (!process.env.ON3_SPLASH_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
+if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
 app.on('open-url', (e, url) => { e.preventDefault(); if (app.isReady()) deepLink(url); else app.whenReady().then(() => deepLink(url)); });
 if (!process.env.ON3_SPLASH_SHOT && !app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', (e, argv) => { const link = (argv || []).find((a) => String(a).startsWith(`${SCHEME}://`)); if (link) deepLink(link); else togglePanel(true); });
@@ -466,6 +485,7 @@ ipcMain.handle('desk:detect', (e) => (fromOurPage(e) ? detect() : null));
 ipcMain.handle('desk:connect', async (e, key, o) => { if (!fromOurPage(e)) return null; try { return await connect(String(key || ''), o || {}); } catch (err) { log(`connect ${key} failed: ${err.message}`); return { ok: false, error: err.message }; } });
 ipcMain.handle('bubble:toggle', (e) => { if (fromOurPage(e)) togglePanel(); });
 ipcMain.handle('panel:hide', (e) => { if (fromOurPage(e)) togglePanel(false); });
+ipcMain.handle('panel:mini', (e, what) => (fromOurPage(e) ? (what === 'toggle' ? setMini(!miniFrom) : !!miniFrom) : false));
 // the terminal's own calls: only from app.html in the panel
 // THE LOOK (0.9.0): which color theme and which corner icon. looks.js owns the lists; here only the choice is kept
 // (~/.0n/desk/look.json) and handed to the two windows. Only the app's own Settings may change it.
@@ -534,8 +554,8 @@ app.whenReady().then(async () => {
   tray = new Tray(nativeImage.createFromPath(join(HERE, 'assets', 'tray.png')));
   tray.on('click', () => togglePanel());
   refreshTray();
-  try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
-  startLoopback();
+  if (!process.env.ON3_MINI_SHOT) { try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
+  startLoopback(); }
   globalShortcut.register('CommandOrControl+Shift+Space', () => togglePanel());
   step(35, 'Looking for the AI programs on this computer…');
   try { await Promise.race([detect(), pause(6000)]); } catch (e) { log(`detect: ${e.message}`); }
@@ -636,6 +656,24 @@ app.whenReady().then(async () => {
       writeFileSync(join(dir, 'info.json'), JSON.stringify({ info: term.info(), text: await panel.webContents.executeJavaScript("document.getElementById('log').innerText") }, null, 2));
       await panel.webContents.executeJavaScript("document.querySelector('.tab[data-p=cmds]').click();true"); await new Promise((r) => setTimeout(r, 800));
       writeFileSync(join(dir, '3-commands.png'), (await panel.webContents.capturePage()).toPNG());
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    app.quit();
+  }, 1500);
+  // ON3_MINI_SHOT=<dir>: prove the small bar — press the real – button, capture, press it again, write the three window sizes.
+  // Touches nothing of the person's: no shim, no on3:// registration, no loopback door. Run with ON3_NO_AGENT=1 and its own
+  // --user-data-dir so it runs beside the real app.
+  if (process.env.ON3_MINI_SHOT) setTimeout(async () => {
+    const dir = process.env.ON3_MINI_SHOT; mkdirSync(dir, { recursive: true });
+    try {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms)); const press = () => panel.webContents.executeJavaScript("document.getElementById('mini').click()");
+      const look = async () => ({ bounds: panel.getBounds(), resizable: panel.isResizable(), onTop: panel.isAlwaysOnTop(), ...(await panel.webContents.executeJavaScript("({ mini: document.body.classList.contains('mini'), button: document.getElementById('mini').textContent, title: document.getElementById('mini').title, shown: [...document.body.children].filter((e) => e.offsetParent !== null).map((e) => e.className || e.id) })")) });
+      togglePanel(true); await wait(3500);
+      const before = await look(); writeFileSync(join(dir, 'full.png'), (await panel.webContents.capturePage()).toPNG());
+      await press(); await wait(900);
+      const small = await look(); writeFileSync(join(dir, 'small.png'), (await panel.webContents.capturePage()).toPNG());
+      await press(); await wait(900);
+      const after = await look();
+      writeFileSync(join(dir, 'mini.json'), JSON.stringify({ version: app.getVersion(), before, small, after }, null, 2));
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.quit();
   }, 1500);

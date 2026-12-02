@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('on3app', {
 // THE TERMINAL (app.html only; main checks the sender page on every call)
 contextBridge.exposeInMainWorld('on3term', {
   info: () => ipcRenderer.invoke('term:info'),
+  replay: () => ipcRenderer.invoke('term:replay'), // what is on the screen, kept by the app: drawn again after the window reloads
   send: (text) => ipcRenderer.invoke('term:send', String(text || '')),
   stop: () => ipcRenderer.invoke('term:stop'),
   setEngine: (name) => ipcRenderer.invoke('term:engine', String(name || '')),
@@ -47,5 +48,7 @@ contextBridge.exposeInMainWorld('on3term', {
   attach: (paths) => ipcRenderer.invoke('term:attach', (Array.isArray(paths) ? paths : []).map(String)),
   openJobs: () => ipcRenderer.invoke('term:jobs'),
   hide: () => ipcRenderer.invoke('panel:hide'),
+  // the small bar: 'toggle' switches it, 'get' asks; both answer true when the window is the small bar
+  mini: (what) => ipcRenderer.invoke('panel:mini', what === 'toggle' ? 'toggle' : 'get'),
   onEvent: (cb) => { const h = (_e, o) => cb(o); ipcRenderer.on('term:event', h); return () => ipcRenderer.removeListener('term:event', h); },
 });

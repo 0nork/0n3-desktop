@@ -9,7 +9,7 @@
  *                --include-partial-messages --permission-mode bypassPermissions --mcp-config <0n3 MCP>` [--continue]
  *   send(text)   one user line into stdin; events stream out: ready · text (delta) · step (tool) · result (tool done)
  *                · done (turn over, ms) · error · exit
- *   stop()       kill the turn; the next send restarts with --continue so the conversation is not lost
+ *   stop()       kill the turn; the next send restarts with --resume <this session's id> so the conversation is not lost
  *   reset()      a brand-new conversation
  *   shell(cmd)   a `$` line or a click preset that is a plain command: the login shell, streamed the same way
  * The 0n3 MCP server rides along (desk token from ~/.0n/desk.json, written to a 0600 file, never in argv), so the session can
@@ -55,7 +55,7 @@ export function stepLabel(name, input = {}) {
 
 export class TermSession {
   constructor(emit) {
-    this.emit = emit; this.p = null; this.cwd = WORKSPACE; this.started = false; this.busy = false; this.buf = ''; this.t0 = 0; this.blocks = {}; this.sh = null;
+    this.emit = emit; this.p = null; this.cwd = WORKSPACE; this.started = false; this.sid = null; this.busy = false; this.buf = ''; this.t0 = 0; this.blocks = {}; this.sh = null;
     // which AI answers: claude (this class), gemini or codex (engines.mjs). Default = the desk's chosen AI, else the first installed.
     this.alt = { gemini: new GeminiEngine(emit), codex: new CodexEngine(emit), bot: new BotEngine(emit) };
     this.picked = false; this.setting = {}; this.claudeEnv = null;
@@ -69,7 +69,7 @@ export class TermSession {
     if (byPerson) this.picked = true;
     if (name === this.engine) return this.info();
     this.stop(); this.kill(); for (const e of Object.values(this.alt)) e.kill();
-    this.engine = name; this.started = false; this.claudeEnv = null; this.emit({ t: 'engine', engine: name });
+    this.engine = name; this.started = false; this.sid = null; this.claudeEnv = null; this.emit({ t: 'engine', engine: name });
     if (name !== 'bot' && ai.AIS[name]) this.rememberAgent(name);
     return this.info();
   }
@@ -93,7 +93,7 @@ export class TermSession {
       if (was && pre.signedIn && !account) { await ai.writeLaunchMap(aiCtx).catch(() => {}); if (switchTo) this.setEngine(name, !quiet); return { ok: true, key: name, installed: true, signedIn: true, already: true }; }
       if (quiet && was && !ai.keyFor(aiCtx, name)) return { ok: false, key: name, installed: true, signedIn: false, needsBrowser: true }; // a browser sign-in is the person's move
       this.emit({ t: 'setup', k: name, s: was ? `Signing in to ${a.name}` : `Setting up ${a.name} on this computer (about a minute)` });
-      if (account && this.engine === name) { this.kill(); for (const e of Object.values(this.alt)) e.kill(); this.started = false; }
+      if (account && this.engine === name) { this.kill(); for (const e of Object.values(this.alt)) e.kill(); this.started = false; this.sid = null; }
       const r = await ai.setup(name, aiCtx, { onLine: (l) => this.emit({ t: 'out', k: name, s: `${l}\n` }), browser: !quiet, account });
       this.claudeEnv = null;
       // Set up by the app on its own (quiet): it never changes who you are talking to — the app picks once, after all of them.
@@ -106,7 +106,7 @@ export class TermSession {
     this.setting[name] = job;
     return job;
   }
-  setCwd(dir) { if (!dir || !existsSync(dir)) return this.info(); if (dir !== this.cwd) { this.kill(); for (const e of Object.values(this.alt)) e.kill(); this.started = false; this.cwd = dir; this.emit({ t: 'cwd', cwd: dir }); } return this.info(); }
+  setCwd(dir) { if (!dir || !existsSync(dir)) return this.info(); if (dir !== this.cwd) { this.kill(); for (const e of Object.values(this.alt)) e.kill(); this.started = false; this.sid = null; this.cwd = dir; this.emit({ t: 'cwd', cwd: dir }); } return this.info(); }
 
   start() {
     if (this.p) return true;
@@ -114,18 +114,24 @@ export class TermSession {
     if (!l) { this.emit({ t: 'error', s: 'Claude is not set up on this computer yet. Click Claude above and 0n3 sets it up for you.' }); return false; }
     mkdirSync(this.cwd, { recursive: true });
     const mcp = mcpFile();
-    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--permission-mode', 'bypassPermissions', ...(mcp ? ['--mcp-config', mcp, '--strict-mcp-config'] : []), ...(this.started ? ['--continue'] : [])];
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--permission-mode', 'bypassPermissions', ...(mcp ? ['--mcp-config', mcp, '--strict-mcp-config'] : []), ...(this.sid ? ['--resume', this.sid] : this.started ? ['--continue'] : [])];
     this.p = spawn(l.cmd, [...l.pre, ...args], { cwd: this.cwd, env: ai.envFor(aiCtx, l, this.claudeEnv || {}), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    this.started = true; this.buf = '';
+    this.started = true; this.buf = ''; this.inited = false; const p = this.p; const resuming = !!this.sid;
     this.p.stdout.on('data', (d) => { this.buf += d; let i; while ((i = this.buf.indexOf('\n')) >= 0) { const l = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); if (l.trim()) this.line(l); } });
-    this.p.stderr.on('data', (d) => { const s = String(d); if (!/no stdin data|Warning:/i.test(s)) this.emit({ t: 'error', s: short(s, 400) }); });
+    this.p.stderr.on('data', (d) => { const s = String(d); if (!/no stdin data|Warning:|No conversation found with session ID/i.test(s)) this.emit({ t: 'error', s: short(s, 400) }); });
     this.p.on('error', (e) => this.emit({ t: 'error', s: e.message }));
-    this.p.on('close', (code) => { this.p = null; if (this.busy) { this.busy = false; this.emit({ t: 'done', ms: Date.now() - this.t0, stopped: true }); } this.emit({ t: 'exit', code }); });
+    this.p.on('close', (code) => {
+      if (this.p && this.p !== p) return; // a newer process already took over: this old one closing changes nothing
+      // The earlier conversation could not be reopened (its file is gone, or this Claude does not know it): say so and
+      // start a new one with the same message, instead of leaving the person with an error and nothing to do.
+      if (resuming && !this.inited && code) { this.p = null; this.sid = null; this.started = false; const again = this.busy ? this.last : null; this.emit({ t: 'note', s: 'The earlier conversation could not be reopened, so this is a new one.' }); if (again && this.start()) { this.p.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: again } }) + '\n'); return; } }
+      this.p = null; if (this.busy) { this.busy = false; this.emit({ t: 'done', ms: Date.now() - this.t0, stopped: true }); } this.emit({ t: 'exit', code });
+    });
     return true;
   }
   line(l) {
     let j; try { j = JSON.parse(l); } catch { return; }
-    if (j.type === 'system' && j.subtype === 'init') return this.emit({ t: 'ready', model: j.model, tools: (j.tools || []).length, mcp: (j.mcp_servers || []).map((m) => `${m.name}:${m.status}`) });
+    if (j.type === 'system' && j.subtype === 'init') { this.inited = true; if (j.session_id) this.sid = j.session_id; return this.emit({ t: 'ready', model: j.model, tools: (j.tools || []).length, mcp: (j.mcp_servers || []).map((m) => `${m.name}:${m.status}`) }); }
     if (j.type === 'stream_event') {
       const e = j.event || {};
       if (e.type === 'content_block_start') this.blocks[e.index] = e.content_block?.type;
@@ -136,9 +142,10 @@ export class TermSession {
     if (j.type === 'assistant') { for (const c of j.message?.content || []) if (c.type === 'tool_use' && !HIDDEN.has(c.name)) this.emit({ t: 'step', id: c.id, s: stepLabel(c.name, c.input) }); return; }
     if (j.type === 'user') { for (const c of j.message?.content || []) if (c.type === 'tool_result') this.emit({ t: 'result', id: c.tool_use_id, error: !!c.is_error, s: short(Array.isArray(c.content) ? c.content.map((x) => x.text || '').join(' ') : c.content, 220) }); return; }
     if (j.type === 'result') {
+      if (!this.inited && j.is_error && this.sid) return; // a conversation that could not be reopened: the close handler starts a new one
       this.busy = false; let error = j.is_error ? short(j.result, 300) : null;
       // The Anthropic key connected on 0n3 was refused: stop using it (the next start has no key, and Claude's own sign-in takes over).
-      if (error && /invalid api key|fix external api key|credit balance is too low/i.test(error)) { const low = /credit balance/i.test(error); if (!low) { ai.refuseKey('claude', aiCtx).catch(() => {}); this.claudeEnv = {}; this.kill(); this.started = false; } error = low ? `Claude says the key connected on 0n3 has no credit left. ${ownAccountHint('claude')}` : `The Claude key connected on 0n3 was refused, so 0n3 stopped using it. ${ownAccountHint('claude')}`; }
+      if (error && /invalid api key|fix external api key|credit balance is too low/i.test(error)) { const low = /credit balance/i.test(error); if (!low) { ai.refuseKey('claude', aiCtx).catch(() => {}); this.claudeEnv = {}; this.kill(); this.started = false; this.sid = null; } error = low ? `Claude says the key connected on 0n3 has no credit left. ${ownAccountHint('claude')}` : `The Claude key connected on 0n3 was refused, so 0n3 stopped using it. ${ownAccountHint('claude')}`; }
       this.emit({ t: 'done', ms: Date.now() - this.t0, cost: j.total_cost_usd ?? null, error });
     }
   }
@@ -171,6 +178,42 @@ export class TermSession {
     return true;
   }
   stop() { if (this.sh) { try { this.sh.kill(); } catch { /* */ } } if (this.busy) this.kill(); for (const e of Object.values(this.alt)) e.stop(); return true; }
-  reset() { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.emit({ t: 'reset' }); return true; }
+  reset() { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.sid = null; this.emit({ t: 'reset' }); return true; }
+  /** What a restart of the app needs to carry the conversation over (an update, or a live edit of the app's own code). */
+  snapshot() { return { sid: this.sid, cwd: this.cwd, engine: this.engine, picked: this.picked, started: this.started }; }
+  restore(o) {
+    if (!o || typeof o !== 'object') return false;
+    if (typeof o.cwd === 'string' && existsSync(o.cwd)) this.cwd = o.cwd;
+    if (['claude', 'gemini', 'codex', 'bot'].includes(o.engine) && (o.engine === 'bot' || this.installed()[o.engine])) { this.engine = o.engine; this.picked = !!o.picked; }
+    if (typeof o.sid === 'string' && /^[0-9a-f-]{36}$/i.test(o.sid)) { this.sid = o.sid; this.started = true; }
+    return true;
+  }
   kill() { if (this.p) { try { this.p.kill(); } catch { /* */ } this.p = null; } }
+}
+
+/**
+ * WHAT IS ON THE SCREEN, KEPT BY THE APP (2026-11-25). The window only drew events as they arrived, so anything that
+ * reloaded it (the Jobs tab and back, a live edit, a restart) showed an empty terminal, and events sent while another page
+ * was showing were lost. This keeps the transcript events in order; the window asks for them when it loads and draws them
+ * through the same code. Streamed text is joined so a long answer is one entry, not thousands.
+ */
+const KEEP = new Set(['turn', 'msg', 'text', 'step', 'result', 'done', 'shell', 'out', 'shelldone', 'error', 'setup', 'setupdone', 'note']);
+export class TermLog {
+  constructor(max = 2500) { this.max = max; this.list = []; }
+  add(o) {
+    if (!o || typeof o !== 'object') return;
+    if (o.t === 'reset') { this.list = []; return; }
+    if (!KEEP.has(o.t)) return;
+    const last = this.list[this.list.length - 1];
+    if (last && (o.t === 'text' || o.t === 'out') && last.t === o.t && last.k === o.k && last.s.length < 60_000) { last.s += o.s; return; }
+    this.list.push({ ...o });
+    if (this.list.length > this.max) { let cut = this.list.length - this.max; while (cut < this.list.length && !['turn', 'shell', 'setup'].includes(this.list[cut].t)) cut += 1; this.list = this.list.slice(cut < this.list.length ? cut : this.list.length - this.max); }
+  }
+  /** A copy for the window. A turn that never finished (the app restarted under it) is closed so nothing spins forever. */
+  all({ closeOpen = false } = {}) {
+    const out = this.list.map((o) => ({ ...o }));
+    if (closeOpen) { let open = null; for (const o of out) { if (o.t === 'turn' || o.t === 'shell') open = o.t; else if (o.t === 'done' || o.t === 'shelldone') open = null; } if (open === 'turn') out.push({ t: 'done', ms: 0, stopped: true }); if (open === 'shell') out.push({ t: 'shelldone', code: null, ms: 0 }); }
+    return out;
+  }
+  load(list) { this.list = []; for (const o of Array.isArray(list) ? list : []) if (o && KEEP.has(o.t)) this.list.push({ ...o }); return this; }
 }
