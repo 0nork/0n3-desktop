@@ -38,6 +38,7 @@
       "app.html",
       "app.js",
       "term-session.mjs",
+      "history.mjs",
       "engines.mjs",
       "ai-setup.mjs",
       "updater.mjs",
