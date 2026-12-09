@@ -42,6 +42,9 @@ contextBridge.exposeInMainWorld('on3term', {
   setup: (name) => ipcRenderer.invoke('term:setup', String(name || '')), // install it if missing, sign it in, talk to it
   signin: (name) => ipcRenderer.invoke('term:signin', String(name || '')), // its own browser sign-in, instead of the key connected on 0n3
   reset: () => ipcRenderer.invoke('term:reset'),
+  history: () => ipcRenderer.invoke('term:history'), // kept conversations, newest first (history.mjs)
+  openConvo: (id) => ipcRenderer.invoke('term:open', String(id || '')),
+  forgetConvo: (id) => ipcRenderer.invoke('term:forget', String(id || '')),
   pickFolder: () => ipcRenderer.invoke('term:pick'),
   // drag and drop: the real path of each dropped File, then what main says it is ({ path, name, kind: folder|image|file, size })
   pathFor: (file) => { try { return webUtils.getPathForFile(file) || ''; } catch (e) { return ''; } },

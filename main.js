@@ -20,6 +20,7 @@ import { join, dirname, basename, extname, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { TermSession, TermLog, WORKSPACE, setAiContext } from './term-session.mjs';
+import { History, newId } from './history.mjs';
 import * as ai from './ai-setup.mjs';
 import * as updater from './updater.mjs';
 
@@ -235,7 +236,12 @@ let bubble = null; let panel = null; let tray = null;
 // The 0n3.app chat (jobs, the phone, alerts) is one tab away; the panel loads it and comes back with on3desktop.terminal().
 // Every transcript event is also kept here (TermLog), so the window can draw the conversation again after it reloads.
 const termLog = new TermLog();
-const sendTerm = (o) => { termLog.add(o); if (o?.t === 'done' || o?.t === 'shelldone' || o?.t === 'exit') setTimeout(() => liveRestartIfWanted(), 400); if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('term:event', o); };
+// TERMINAL HISTORY (history.mjs, 0.11.0): the conversation on the screen is kept as a file after every answer, before New,
+// before opening another and on quit; the History panel lists and reopens them.
+const history = new History(); let convoId = newId(); let keepT = null;
+function keepConvo() { clearTimeout(keepT); keepT = null; try { history.save(convoId, { events: termLog.all({ closeOpen: true }), term: term.snapshot() }); } catch (e) { log(`conversation not kept: ${e.message}`); } }
+const keepSoon = () => { clearTimeout(keepT); keepT = setTimeout(keepConvo, 600); };
+const sendTerm = (o) => { termLog.add(o); if (['done', 'shelldone', 'setupdone', 'error'].includes(o?.t)) keepSoon(); if (o?.t === 'done' || o?.t === 'shelldone' || o?.t === 'exit') setTimeout(() => liveRestartIfWanted(), 400); if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('term:event', o); };
 const term = new TermSession(sendTerm);
 
 // ── THE CONVERSATION SURVIVES A RESTART (2026-11-25) ──────────────────────────────────────────────────────────────────
@@ -243,7 +249,7 @@ const term = new TermSession(sendTerm);
 // Claude session it was; the next start reads it once, within ten minutes, and the terminal carries on where it was.
 const RESUME_FILE = process.env.ON3_RESUME_FILE || join(HOME, '.0n', 'desk', 'resume.json');
 function saveResume(note) {
-  try { mkdirSync(dirname(RESUME_FILE), { recursive: true }); writeFileSync(RESUME_FILE, JSON.stringify({ at: Date.now(), term: term.snapshot(), events: termLog.all({ closeOpen: true }), note: note || null, panel: !!(panel && panel.isVisible()) }), { mode: 0o600 }); return true; }
+  try { mkdirSync(dirname(RESUME_FILE), { recursive: true }); writeFileSync(RESUME_FILE, JSON.stringify({ at: Date.now(), convo: convoId, term: term.snapshot(), events: termLog.all({ closeOpen: true }), note: note || null, panel: !!(panel && panel.isVisible()) }), { mode: 0o600 }); return true; }
   catch (e) { log(`resume not saved: ${e.message}`); return false; }
 }
 let resumed = null;
@@ -251,7 +257,7 @@ function takeResume() {
   try {
     const o = JSON.parse(readFileSync(RESUME_FILE, 'utf8')); try { unlinkSync(RESUME_FILE); } catch { /* */ }
     if (!o || Date.now() - Number(o.at || 0) > 10 * 60_000) return null;
-    termLog.load(o.events); term.restore(o.term); if (o.note) termLog.add({ t: 'note', s: String(o.note).slice(0, 400) });
+    termLog.load(o.events); term.restore(o.term); if (typeof o.convo === 'string' && /^[a-z0-9-]{6,60}$/.test(o.convo)) convoId = o.convo; if (o.note) termLog.add({ t: 'note', s: String(o.note).slice(0, 400) });
     log(`resumed the conversation${o.term?.sid ? ` ${o.term.sid}` : ''} (${termLog.list.length} lines on screen)`);
     return (resumed = o);
   } catch { return null; }
@@ -262,7 +268,7 @@ function takeResume() {
 // window shows (app.html, app.js, looks.js, bubble.html, assets) reloads that window at once. A change to the app's own
 // engine (main.js, the terminal, the AI setup) needs the app to start again: it waits until nothing is running in the
 // terminal, checks the changed files really parse, then restarts and the conversation carries over.
-const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT;
+const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT;
 const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
 const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'agent-runner.mjs', 'package.json']);
 let liveT = 0; const liveChanged = new Set(); const liveEngine = new Set(); let liveBusy = false;
@@ -471,12 +477,12 @@ function deepLink(url) {
   togglePanel(true);
 }
 // (the start-screen proof run registers nothing: it must not take the 0n3:// links away from the installed app)
-if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
+if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
 app.on('open-url', (e, url) => { e.preventDefault(); if (app.isReady()) deepLink(url); else app.whenReady().then(() => deepLink(url)); });
 if (!process.env.ON3_SPLASH_SHOT && !app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', (e, argv) => { const link = (argv || []).find((a) => String(a).startsWith(`${SCHEME}://`)); if (link) deepLink(link); else togglePanel(true); });
 app.on('window-all-closed', () => { /* stay in the tray */ });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stopAgent(); term.kill(); for (const x of Object.values(term.alt)) x.kill(); });
+app.on('will-quit', () => { keepConvo(); globalShortcut.unregisterAll(); stopAgent(); term.kill(); for (const x of Object.values(term.alt)) x.kill(); });
 
 ipcMain.handle('desk:status', (e) => (fromOurPage(e) ? status() : null));
 ipcMain.handle('desk:login', (e, token) => (fromOurPage(e) ? login(token) : null));
@@ -515,7 +521,18 @@ ipcMain.handle('term:setup', async (e, name) => { if (!fromApp(e)) return null; 
 ipcMain.handle('term:signin', async (e, name) => { if (!fromApp(e)) return null; const r = await term.setup(String(name || ''), { switchTo: true, account: true }).catch((err) => ({ ok: false, error: err.message })); return { ...r, info: term.info() }; });
 // The person's own signed-in 0n3 page hands over the AI keys they connected (never an app or AI key: see /api/vault/ai-keys).
 ipcMain.handle('ai:keys', (e, keys) => { try { if (new URL(e.senderFrame?.url || e.sender.getURL()).origin !== new URL(ON3).origin) return false; } catch { return false; } takeKeys(keys, 'the 0n3 page'); provT = 0; setTimeout(() => provision('keys'), 300); return true; });
-ipcMain.handle('term:reset', (e) => (fromApp(e) ? term.reset() : false));
+ipcMain.handle('term:reset', (e) => { if (!fromApp(e)) return false; keepConvo(); convoId = newId(); return term.reset(); });
+// History (history.mjs): list, open one (it replaces what is on the screen and carries on), forget one.
+ipcMain.handle('term:history', (e) => (fromApp(e) ? { current: convoId, list: history.list() } : null));
+ipcMain.handle('term:open', (e, id) => {
+  if (!fromApp(e)) return null; id = String(id || '');
+  if (id === convoId) return { ok: true, same: true };
+  if (term.busy) return { ok: false, error: 'It is still answering. Press Stop first, then open the other conversation.' };
+  const o = history.get(id); if (!o) return { ok: false, error: 'That conversation is not on this computer any more.' };
+  keepConvo(); term.open({ sid: o.sid, cwd: o.cwd, engine: o.engine, picked: true }); termLog.load(o.events); convoId = id;
+  return { ok: true, resumable: !!(o.engine === 'claude' && o.sid), engine: o.engine };
+});
+ipcMain.handle('term:forget', (e, id) => (fromApp(e) ? history.remove(String(id || '')) : false));
 ipcMain.handle('term:pick', async (e) => { if (!fromApp(e)) return null; const { dialog } = await import('electron'); const r = await dialog.showOpenDialog(panel, { properties: ['openDirectory', 'createDirectory'], defaultPath: term.cwd || WORKSPACE, title: 'The folder your terminal works in' }); return r.canceled || !r.filePaths[0] ? term.info() : term.setCwd(r.filePaths[0]); });
 // Dropped onto the terminal: say what each path is (folder, image or file) so the page can show it and the AI is told the kind.
 const IMG = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.svg', '.avif']);
@@ -554,7 +571,7 @@ app.whenReady().then(async () => {
   tray = new Tray(nativeImage.createFromPath(join(HERE, 'assets', 'tray.png')));
   tray.on('click', () => togglePanel());
   refreshTray();
-  if (!process.env.ON3_MINI_SHOT) { try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
+  if (!process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT) { try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
   startLoopback(); }
   globalShortcut.register('CommandOrControl+Shift+Space', () => togglePanel());
   step(35, 'Looking for the AI programs on this computer…');
@@ -598,6 +615,23 @@ app.whenReady().then(async () => {
       }
       const seen = await js("({ saved: localStorage.getItem('0n3.look'), neon: getComputedStyle(document.documentElement).getPropertyValue('--neon') })");
       writeFileSync(join(dir, 'look.json'), JSON.stringify({ lists, look, file: readFileSync(LOOK_FILE, 'utf8'), seen, bubbleIcon: await bubble.webContents.executeJavaScript("document.getElementById('btn').dataset.icon") }, null, 2));
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    app.quit();
+  }, 1500);
+  // ON3_HIST_SHOT=<dir>: prove History — with ON3_HISTORY_DIR=<tmp> holding sample conversations (and ON3_RESUME_FILE,
+  // ON3_LOOK_FILE, ON3_NO_AGENT=1, --user-data-dir=<tmp>): open the panel, open one conversation, ask to delete one, then the
+  // wide window with the panel docked. Sends nothing to any AI; touches nothing of the person's.
+  if (process.env.ON3_HIST_SHOT) setTimeout(async () => {
+    const dir = process.env.ON3_HIST_SHOT; mkdirSync(dir, { recursive: true });
+    const js = (c) => panel.webContents.executeJavaScript(c); const text = () => js("document.getElementById('log').innerText");
+    const shot = async (n, extra = {}) => { writeFileSync(join(dir, `${n}.json`), JSON.stringify({ log: await text(), list: await js("document.getElementById('histlist').innerText"), term: term.snapshot(), convo: convoId, ...extra }, null, 2)); writeFileSync(join(dir, `${n}.png`), (await panel.webContents.capturePage()).toPNG()); };
+    try {
+      togglePanel(true); await pause(2200);
+      await js("document.getElementById('histbtn').click(); 1"); await pause(700); await shot('1-history-open');
+      await js("[...document.querySelectorAll('#histlist .hi button.o')].find((b) => /Base44/.test(b.textContent)).click(); 1"); await pause(900); await shot('2-opened-claude');
+      await js("document.getElementById('hist').classList.contains('open') || document.getElementById('histbtn').click(); 1"); await pause(600);
+      await js("document.querySelectorAll('#histlist .hi .d')[0].click(); 1"); await pause(400); await shot('3-delete-asks');
+      panel.setSize(1100, 760); await pause(800); await shot('4-wide-docked');
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.quit();
   }, 1500);

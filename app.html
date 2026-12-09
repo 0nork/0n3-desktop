@@ -108,6 +108,20 @@ textarea::placeholder,input::placeholder{color:var(--mut);opacity:.8}
 #updov .utext{min-height:20px;font:13px var(--mono);color:var(--mut);max-width:36ch}
 #updov .uerr{color:var(--bad)}#updov .urow{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
 #updov .urow button{background:var(--glass2);border:1px solid var(--line2);color:var(--ink);border-radius:10px;padding:8px 14px;font:600 13px inherit;cursor:pointer}
+/* HISTORY (0.11.0): past terminal conversations, on the right. Docked beside the log when the window is wide, over it when narrow. */
+#p-term{position:relative}
+#hist{position:absolute;top:43px;right:0;bottom:0;width:min(290px,86%);display:none;flex-direction:column;gap:6px;padding:10px;background:linear-gradient(rgba(var(--rgb),.07),rgba(var(--rgb),.03)),var(--bg);border-left:1px solid var(--line2);box-shadow:-12px 0 30px rgba(0,0,0,.45);z-index:30;isolation:isolate}
+#hist.open{display:flex}
+#hist .hh{display:flex;align-items:center;gap:8px}#hist .hh b{flex:1;font-size:13px}
+#hist .hh button:not(.x){background:var(--acc);color:var(--on);border:0;border-radius:9px;padding:4px 10px;font:600 12px inherit;cursor:pointer;white-space:nowrap}
+#histlist{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:2px}
+.hg{font:600 10.5px/1 inherit;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);padding:10px 8px 4px}
+.hi{display:flex;align-items:center;gap:2px;border-radius:10px}.hi:hover{background:rgba(255,255,255,.06)}.hi.on{background:rgba(var(--rgb),.16);box-shadow:inset 0 0 0 1px rgba(var(--rgb),.4)}
+.hi .o{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;background:none;border:0;color:var(--ink);text-align:left;padding:7px 8px;cursor:pointer;font:inherit}
+.hi .t{font-size:12.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hi .s{font-size:11px;color:var(--mut);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hi .d{flex:none;background:none;border:0;color:var(--mut);cursor:pointer;opacity:0;font-size:16px;padding:2px 7px;border-radius:8px}.hi:hover .d,.hi .d:focus-visible{opacity:1}.hi .d.sure{opacity:1;color:#fff;background:var(--bad);font-size:11px;font-weight:600}
+#histlist .none{color:var(--mut);font-size:12px;padding:10px 8px}
+@media (min-width:860px){#p-term.hist-on #log,#p-term.hist-on .quick,#p-term.hist-on .atts,#p-term.hist-on #f{margin-right:290px}#p-term.hist-on #hist{box-shadow:none}}
 </style>
 </head>
 <body>
@@ -115,10 +129,11 @@ textarea::placeholder,input::placeholder{color:var(--mut);opacity:.8}
 <div class="nav"><div class="seg"><button class="tab on" data-p="term" title="Terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.500" width="18" height="15" rx="3"/><path d="M7.500 10l3 2.500-3 2.500M13 15h3.500"/></svg><span>Terminal</span></button><button class="tab" data-p="cmds" title="Commands"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="7" height="7" rx="2"/><rect x="13.500" y="3.500" width="7" height="7" rx="2"/><rect x="3.500" y="13.500" width="7" height="7" rx="2"/><rect x="13.500" y="13.500" width="7" height="7" rx="2"/></svg><span>Commands</span></button><button class="tab" data-p="jobs" title="Jobs &amp; phone: opens the 0n3 chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2.500" width="10" height="19" rx="2.600"/><path d="M11 18h2"/></svg><span>Jobs &amp; phone</span></button></div><span class="grow"></span><div class="seg"><button class="tab ico" data-p="set" title="Settings: color theme and corner icon" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.200"/><path d="M19.400 13.500a7.600 7.600 0 0 0 0-3l2-1.500-2-3.500-2.400 1a7.600 7.600 0 0 0-2.600-1.500L14 2.500h-4l-.4 2.500A7.600 7.600 0 0 0 7 6.500l-2.400-1-2 3.500 2 1.500a7.600 7.600 0 0 0 0 3l-2 1.500 2 3.500 2.400-1a7.600 7.600 0 0 0 2.600 1.500l.4 2.500h4l.4-2.500a7.600 7.600 0 0 0 2.600-1.500l2.400 1 2-3.500z"/></svg></button></div></div>
 
 <section class="pane on" id="p-term">
-  <div class="bar"><span class="eng" id="eng"></span><span class="cwd" id="cwd" title="Click to choose the folder it works in">~</span><button id="new" title="Start a fresh conversation">New</button><button id="stop" disabled>Stop</button></div>
+  <div class="bar"><span class="eng" id="eng"></span><span class="cwd" id="cwd" title="Click to choose the folder it works in">~</span><button id="histbtn" title="Your past conversations">History</button><button id="new" title="Start a fresh conversation">New</button><button id="stop" disabled>Stop</button></div>
   <div id="log"><div class="empty" id="empty"><b>This is your terminal.</b><br>Talk to it in plain English. It works on this computer and in every app you connected to 0n3. Pick who answers at the top: <b>Claude</b>, <b>ChatGPT</b> or <b>Gemini</b>. If one is not on this computer yet, click its name and 0n3 installs it and signs you in. Nothing else to set up.</div></div>
   <div class="quick" id="quick"></div>
   <div class="atts" id="atts"></div>
+  <aside id="hist" aria-label="Past conversations"><div class="hh"><b>History</b><button type="button" id="histnew">New chat</button><button type="button" class="x" id="histx" title="Close">×</button></div><div id="histlist"></div></aside>
   <form id="f"><textarea id="in" rows="1" placeholder="Ask anything, or $ a command" title="Enter sends · Shift+Enter makes a new line · ↑ brings back what you said before"></textarea><button class="go" id="go">Send</button></form>
 </section>
 

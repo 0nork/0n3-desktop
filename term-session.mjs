@@ -179,6 +179,9 @@ export class TermSession {
   }
   stop() { if (this.sh) { try { this.sh.kill(); } catch { /* */ } } if (this.busy) this.kill(); for (const e of Object.values(this.alt)) e.stop(); return true; }
   reset() { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.sid = null; this.emit({ t: 'reset' }); return true; }
+  /** Switch to a kept conversation (history.mjs): stop what runs, then take its AI, folder and Claude session (resumed on the
+   *  next message). No 'reset' event: main loads the kept screen into TermLog itself. */
+  open(o) { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.sid = null; this.restore(o || {}); return this.info(); }
   /** What a restart of the app needs to carry the conversation over (an update, or a live edit of the app's own code). */
   snapshot() { return { sid: this.sid, cwd: this.cwd, engine: this.engine, picked: this.picked, started: this.started }; }
   restore(o) {

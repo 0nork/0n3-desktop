@@ -74,7 +74,7 @@ function busy(on) { $('stop').disabled = !on; $('dot').className = `dot ${on ? '
 
 // Until the kept transcript has been drawn (below), events that arrive are already inside it: they are not drawn twice.
 let replayed = false;
-T.onEvent((o) => { if (replayed) onEvent(o); });
+T.onEvent((o) => { if (replayed) onEvent(o); if (['done', 'shelldone', 'reset'].includes(o?.t)) setTimeout(paintHist, 900); });
 function onEvent(o) {
   const stick = atBottom();
   if (o.t === 'turn') { bubble(o.s, 'me'); newCard(); ensureText().innerHTML = '<span class="cursor"></span>'; busy(true); }
@@ -165,6 +165,50 @@ $('in').addEventListener('keydown', (e) => {
 });
 $('stop').onclick = () => T.stop();
 $('new').onclick = () => T.reset();
+
+// ── HISTORY (0.11.0): past terminal conversations on the right (history.mjs keeps them in ~/.0n/desk/conversations) ──
+const HP = $('hist'), HL = $('histlist'); let histSure = '';
+function histGroup(ms) {
+  const d = new Date(ms), n = new Date(); const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const k = (day(n) - day(d)) / 864e5;
+  return k < 1 ? 'Today' : k < 2 ? 'Yesterday' : k < 7 ? 'Previous 7 days' : k < 30 ? 'Previous 30 days' : d.toLocaleString([], { month: 'long', year: 'numeric' });
+}
+const histWhen = (ms) => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+async function paintHist() {
+  if (!HP.classList.contains('open')) return;
+  const r = await T.history().catch(() => null); if (!r) { HL.innerHTML = '<div class="none">History needs the newest 0n3. Restart the app.</div>'; return; }
+  HL.innerHTML = ''; let g = '';
+  if (!r.list.some((c) => c.id === r.current)) { const d = document.createElement('div'); d.className = 'hi on'; d.innerHTML = '<div class="o"><span class="t">This conversation</span><span class="s">kept after its first answer</span></div>'; HL.appendChild(d); }
+  if (!r.list.length) { const d = document.createElement('div'); d.className = 'none'; d.textContent = 'Your conversations will be listed here.'; HL.appendChild(d); }
+  for (const c of r.list) {
+    const gg = histGroup(c.at); if (gg !== g) { g = gg; const h = document.createElement('div'); h.className = 'hg'; h.textContent = g; HL.appendChild(h); }
+    const row = document.createElement('div'); row.className = `hi${c.id === r.current ? ' on' : ''}`;
+    const o = document.createElement('button'); o.type = 'button'; o.className = 'o'; o.title = c.title;
+    const t = document.createElement('span'); t.className = 't'; t.textContent = c.title;
+    const sub = document.createElement('span'); sub.className = 's'; sub.textContent = `${histWhen(c.at)} · ${ENG[c.engine] || c.engine || ''}${c.turns ? ` · ${c.turns} ${c.turns === 1 ? 'message' : 'messages'}` : ''}`;
+    o.append(t, sub); o.onclick = () => openConvo(c.id);
+    const x = document.createElement('button'); x.type = 'button'; x.className = `d${histSure === c.id ? ' sure' : ''}`; x.textContent = histSure === c.id ? 'Delete' : '×'; x.title = 'Delete this conversation';
+    x.onclick = async () => { if (histSure !== c.id) { histSure = c.id; return paintHist(); } histSure = ''; await T.forgetConvo(c.id); paintHist(); };
+    row.append(o, x); HL.appendChild(row);
+  }
+}
+const histTop = () => { HP.style.top = `${document.querySelector('#p-term .bar').offsetHeight}px`; }; // under the bar, however many lines it wraps to
+window.addEventListener('resize', histTop);
+function histOpen(on) { histTop(); HP.classList.toggle('open', on); $('p-term').classList.toggle('hist-on', on); try { localStorage.setItem('0n3.hist', on ? '1' : '0'); } catch (e) { /* */ } histSure = ''; paintHist(); }
+$('histbtn').onclick = () => histOpen(!HP.classList.contains('open'));
+$('histx').onclick = () => histOpen(false);
+$('histnew').onclick = () => T.reset().then(() => setTimeout(paintHist, 200));
+async function openConvo(id) {
+  const r = await T.openConvo(id);
+  if (!r?.ok) { onEvent({ t: 'note', s: r?.error || 'That conversation could not be opened.', bad: true }); return; }
+  if (r.same) return;
+  // draw the kept conversation exactly as it was, through the same code as a live one
+  log.innerHTML = ''; card = null; tx = null; raw = ''; out = null; busy(false);
+  replayed = false; try { for (const o of (await T.replay()) || []) onEvent(o); } finally { replayed = true; }
+  if (!r.resumable) onEvent({ t: 'note', s: `${ENG[r.engine] || 'This AI'} keeps no session to pick up, so your next message starts it fresh (the conversation above stays here).` });
+  down(true); const i = await T.info(); paintInfo(i); $('cwd').textContent = home(i.cwd, homeDir);
+  if (window.innerWidth < 860) histOpen(false); else paintHist();
+}
 $('cwd').onclick = async () => { const i = await T.pickFolder(); if (i?.cwd) $('cwd').textContent = home(i.cwd, homeDir); };
 $('hide').onclick = () => T.hide();
 // the small bar: – shrinks the window to its top bar, the same button opens it again (main owns the size, see setMini there)
@@ -220,6 +264,7 @@ async function whichAis() {
   paintInfo(i);
   $('cwd').textContent = home(i.cwd, homeDir);
   renderCmds(); renderQuick(); $('in').focus();
+  try { if (localStorage.getItem('0n3.hist') === '1') histOpen(true); } catch (e) { /* */ }
 })();
 
 // ── UPDATE NOW (0.7.0) ────────────────────────────────────────────────────────────────────────────────────────────────
