@@ -1,7 +1,7 @@
 # 0n3 for your desktop
 
-A chat bubble that sits on top of every window. Ask in plain words; **your own AI on this computer** (Claude Code, Codex,
-Gemini CLI or Ollama) does the work through the apps you connected at [0n3.app](https://0n3.app), and asks you before
+A chat bubble that sits on top of every window. Ask in plain words; **your own AI on this computer** (Claude Code, Codex
+or Gemini CLI) does the work through the apps you connected at [0n3.app](https://0n3.app), and asks you before
 anything it is unsure about. No API key, no credits.
 
 **Download:** the latest release — `0n3-mac-arm64.dmg` (Apple silicon), `0n3-mac-x64.dmg` (Intel), `0n3-win-x64.exe`.

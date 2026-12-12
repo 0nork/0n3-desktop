@@ -7,7 +7,7 @@
  *   the BUBBLE   a small always-on-top button; click it (or ⌘⇧Space / Ctrl+Shift+Space) and the chat opens beside it
  *   the PANEL    https://0n3.app/chat — the person's 0n3 account, signed in once; a message is a desk run
  *   the DESK     the 0n3 desk agent (package 0nmcp, desk-agent.js) running as a child of this app: it claims runs for THIS
- *                computer and works them with the AI installed here (Claude Code, Codex, Gemini CLI, Ollama)
+ *                computer and works them with the AI installed here (Claude Code, Codex, Gemini CLI)
  * The panel page hands this app a desk token ONCE (window.on3desktop.login) — it is written to ~/.0n/desk.json by the same
  * code `0n3 desk login` uses, and never shown again. Claude Code's turns call `0n3 desk ask/note/done`; there is no global
  * 0n3 command here, so the app writes a shim at ~/.0n/bin/0n3 that runs the bundled cli.js with this app's own Node.
