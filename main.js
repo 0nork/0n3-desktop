@@ -1156,7 +1156,7 @@ app.whenReady().then(async () => {
         out.pages[r] = { view: b, url: v ? v.webContents.getURL() : null, visible: fullViewOn,
           reach: v ? await v.webContents.executeJavaScript("({ on3window: JSON.stringify(window.on3window || null), on3desktop: typeof window.on3desktop, on3term: typeof window.on3term, on3sessions: typeof window.on3sessions, require: typeof window.require, process: typeof window.process })") : null };
         if (v) { try { writeFileSync(join(dir, `full-${r}-view.png`), (await v.webContents.capturePage()).toPNG()); } catch (e) { out.pages[r].capture = e.message; } }
-        try { const id = fullWin.getMediaSourceId().split(':')[1]; execFileSync('screencapture', ['-x', '-o', `-l${id}`, join(dir, `full-${r}-window.png`)], { timeout: 15_000 }); } catch (e) { out.pages[r].windowCapture = e.message; }
+        // No macOS screencapture here: run from a terminal it asks the user to give that terminal Screen Recording (2026-12-13). capturePage above is enough.
       }
       await js("document.querySelector('.rail [data-r=sess]').click(); 1"); await pause(600);
       out.viewHiddenAgain = fullView ? !fullViewOn : null;
