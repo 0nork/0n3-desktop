@@ -1,0 +1,47 @@
+{
+  "note": "Every way into the 0n3 desktop app, who may use it, and why. scripts/check-route-auth.mjs fails npm test and every dist build when main.js has a way in that is not listed here, or a non-public one with no check. user = the sender is checked (IPC: the 0n3.app page or the app's own windows; loopback: Origin 0n3.app + a 0n token whose account is the one this computer is signed in as). public = no account check, with the reason it is safe.",
+  "measured": "2026-12-13 from main.js 0.11.0+",
+  "markers": {
+    "user": ["fromOurPage\\(e\\)", "fromApp\\(e\\)", "new URL\\(ON3\\)\\.origin", "loginDecision\\("]
+  },
+  "routes": {
+    "loopback GET /status": { "access": "public", "why": "Only pages whose Origin is 0n3.app (browsers cannot fake Origin) holding a 0n_ token. Answers whether the app runs and is signed in, the machine name, the AI name, version and platform, plus sameAccount. No keys, no files, nothing changes." },
+    "loopback POST /login": { "access": "user", "why": "door.mjs loginDecision: the desk key handed over must belong to the same account as the page's own token; a computer signed in as someone else is refused; a computer not signed in yet shows a Sign in / Not now question at the computer first." },
+    "loopback GET /detect": { "access": "user", "why": "After the same-account gates: lists which AI programs are installed on this computer, for the person signed in here." },
+    "loopback POST /ai-keys": { "access": "user", "why": "After the same-account gates: the person's own AI keys from their own 0n3 page, kept for their own AI programs." },
+    "loopback POST /connect": { "access": "user", "why": "After the same-account gates. Writes 0n3 into one AI program's settings with the key the page minted; the address written is always 0n3's own (door.mjs mcpUrl), never the caller's." },
+
+    "ipc desk:status": { "access": "user", "why": "fromOurPage: the 0n3.app page in the panel, the bubble, or app.html. Same answer as /status." },
+    "ipc desk:login": { "access": "user", "why": "fromOurPage: the person signs in inside the app's own window (0n3.app/chat), which hands the desk key over once." },
+    "ipc desk:open": { "access": "user", "why": "fromOurPage, and only http(s) links, opened in the person's browser." },
+    "ipc desk:detect": { "access": "user", "why": "fromOurPage: which AI programs are on this computer." },
+    "ipc desk:connect": { "access": "user", "why": "fromOurPage; connect() writes 0n3's own MCP address only (door.mjs mcpUrl)." },
+    "ipc bubble:toggle": { "access": "user", "why": "fromOurPage: opens or closes the panel." },
+    "ipc panel:hide": { "access": "user", "why": "fromOurPage: hides the panel." },
+    "ipc panel:mini": { "access": "user", "why": "fromOurPage: the small bar on or off." },
+    "ipc look:get": { "access": "user", "why": "fromApp or the bubble: the color theme and icon." },
+    "ipc look:set": { "access": "user", "why": "fromApp: only the app's own Settings may change the look; values are cleaned to short ids." },
+    "ipc update:state": { "access": "user", "why": "fromApp: whether a newer release exists." },
+    "ipc update:check": { "access": "user", "why": "fromApp: asks GitHub for the latest release." },
+    "ipc update:install": { "access": "user", "why": "fromApp: the person pressed Update now." },
+    "ipc term:info": { "access": "user", "why": "fromApp: the terminal's state." },
+    "ipc term:replay": { "access": "user", "why": "fromApp: what is on the terminal screen." },
+    "ipc term:send": { "access": "user", "why": "fromApp: the person typed into their own terminal (runs their AI on this computer). Never the 0n3.app page." },
+    "ipc term:stop": { "access": "user", "why": "fromApp: stop the terminal turn." },
+    "ipc term:engine": { "access": "user", "why": "fromApp: which AI the terminal talks to." },
+    "ipc term:setup": { "access": "user", "why": "fromApp: the person clicked an AI's name (install and sign in)." },
+    "ipc term:signin": { "access": "user", "why": "fromApp: the AI's own browser sign-in." },
+    "ipc ai:keys": { "access": "user", "why": "Sender frame origin must be 0n3.app exactly: the person's own signed-in page hands over their AI keys." },
+    "ipc term:reset": { "access": "user", "why": "fromApp: New chat." },
+    "ipc term:history": { "access": "user", "why": "fromApp: the person's kept conversations on this computer." },
+    "ipc term:open": { "access": "user", "why": "fromApp: reopen one kept conversation." },
+    "ipc term:forget": { "access": "user", "why": "fromApp: delete one kept conversation (second click confirms in the page)." },
+    "ipc term:pick": { "access": "user", "why": "fromApp: the system folder picker; the person chooses." },
+    "ipc term:attach": { "access": "user", "why": "fromApp: describes files the person dropped onto the terminal." },
+    "ipc term:jobs": { "access": "user", "why": "fromApp: loads 0n3.app/chat in the panel." },
+    "ipc panel:terminal": { "access": "user", "why": "fromOurPage: back to the app's own terminal page." },
+
+    "app open-url": { "access": "public", "why": "Any app or page can open an on3:// link. Only on3://setup does anything beyond showing the panel, and that only loads 0n3.app/chat?setup=1; no data from the link is used." },
+    "app second-instance": { "access": "public", "why": "Starting the app again shows the panel or follows an on3:// link through the same deepLink() as open-url." }
+  }
+}

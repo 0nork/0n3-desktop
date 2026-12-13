@@ -12,7 +12,7 @@
  * code `0n3 desk login` uses, and never shown again. Claude Code's turns call `0n3 desk ask/note/done`; there is no global
  * 0n3 command here, so the app writes a shim at ~/.0n/bin/0n3 that runs the bundled cli.js with this app's own Node.
  */
-import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, screen, nativeImage } from 'electron';
+import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, screen, nativeImage, dialog } from 'electron';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync, unlinkSync, readFileSync, copyFileSync, statSync, watch, utimesSync } from 'node:fs';
@@ -23,6 +23,7 @@ import { TermSession, TermLog, WORKSPACE, setAiContext } from './term-session.mj
 import { History, newId } from './history.mjs';
 import * as ai from './ai-setup.mjs';
 import * as updater from './updater.mjs';
+import { loopOrigins, mcpUrl, loginDecision, DEV_ORIGINS } from './door.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // electron-builder leaves node_modules and the runner outside app.asar (asarUnpack) so a child Node process can read them.
@@ -148,7 +149,9 @@ async function detect() {
 async function connect(key, { token, mcp }) {
   if (!/^0n_/.test(String(token || ''))) throw new Error('No 0n3 key for this program.');
   const { planFor } = await setupMod();
-  const plan = planFor(key, { platform: process.platform, home: HOME, env: process.env, token, mcp: mcp || `${ON3}/mcp` });
+  // the key goes beside 0n3's own address only (door.mjs mcpUrl): a caller cannot point the person's key at another server
+  const where = mcpUrl(mcp, ON3); if (mcp && String(mcp) !== where) log(`connect ${key}: asked for ${String(mcp).slice(0, 120)}, wrote ${where}`);
+  const plan = planFor(key, { platform: process.platform, home: HOME, env: process.env, token, mcp: where });
   if (plan.kind === 'file') {
     const existing = existsSync(plan.file) ? readFileSync(plan.file, 'utf8') : '';
     const next = plan.apply(existing);
@@ -186,15 +189,29 @@ async function connect(key, { token, mcp }) {
 // ── the loopback door (2026-11-09): 0n3.app in a browser runs the same Setup through this app ─────────────────────────
 // 127.0.0.1:7473 only. Answers only to 0n3.app (CORS + Origin check) and only for the account signed in on BOTH sides:
 // every call carries the page's 0n token (x-0n3-token); its email must match the desk token's email (Rule 0-SSO: email is
-// the join key). Before the app is signed in, /login accepts a desk token from the page, exactly like the panel does.
-const LOOP_PORT = 7473;
-const LOOP_ORIGINS = new Set([ON3, ON3.replace('://', '://www.'), 'http://localhost:5173', 'http://127.0.0.1:5173']);
+// the join key). /login (door.mjs loginDecision, 2026-12-13): the desk key handed over must belong to the page's own account;
+// a computer signed in as someone else is never switched; a computer not signed in yet asks the person at it first (one
+// click: "Sign this computer in to 0n3 as …?"). The Vite dev pages are let in only when run from source.
+const LOOP_PORT = Number(process.env.ON3_LOOP_PORT) || 7473; // ON3_LOOP_PORT: a proof run beside the installed app
+const LOOP_ORIGINS = loopOrigins(ON3, { packaged: app.isPackaged });
 const whoCache = new Map();
 async function emailOf(token) {
   const hit = whoCache.get(token); if (hit && Date.now() - hit.at < 600_000) return hit.email;
-  const r = await fetch(`${ON3}/api/x/whoami`, { headers: { Authorization: `Bearer ${token}` } }); const j = await r.json().catch(() => ({}));
+  const r = await fetch(`${ON3}/api/x/whoami`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) }); const j = await r.json().catch(() => ({}));
   const email = String(j.account?.email || j.email || '').trim().toLowerCase() || null;
-  whoCache.set(token, { email, at: Date.now() }); return email;
+  if (email) whoCache.set(token, { email, at: Date.now() }); return email; // a failed check is not remembered: the next try asks again
+}
+/** One question at a time, on this computer: may the 0n3 page in the browser sign it in as this account? */
+let signInAsk = null;
+async function askSignIn(email) {
+  signInAsk = (async () => {
+    try { app.focus({ steal: true }); } catch { /* */ }
+    const r = await dialog.showMessageBox({ type: 'question', buttons: ['Sign in', 'Not now'], defaultId: 0, cancelId: 1, noLink: true, title: '0n3',
+      message: `Sign this computer in to 0n3 as ${email}?`,
+      detail: 'The 0n3 page in your browser asked to connect this computer. Jobs sent to that account will run here, with the AI on this computer.\n\nIf you did not just ask for this, press Not now.' });
+    return r.response === 0;
+  })();
+  try { return await signInAsk; } finally { signInAsk = null; }
 }
 async function sameAccount(pageToken) {
   const { loadConfig } = await deskAgent(); const cfg = loadConfig();
@@ -216,7 +233,18 @@ function startLoopback() {
     try {
       const url = new URL(req.url, 'http://127.0.0.1'); const acct = await sameAccount(token);
       if (url.pathname === '/status' && req.method === 'GET') return send(res, 200, { app: true, ...(await status()), sameAccount: acct.same });
-      if (url.pathname === '/login' && req.method === 'POST') { if (acct.signedIn && !acct.same) return send(res, 403, { error: 'This computer is signed in as someone else.' }); return send(res, 200, await login(String(b.token || token))); }
+      if (url.pathname === '/login' && req.method === 'POST') {
+        const next = String(b.token || token); if (!/^0n_/.test(next)) return send(res, 400, { error: 'That is not an 0n token.' });
+        const [pageEmail, nextEmail] = await Promise.all([emailOf(token), next === token ? emailOf(token) : emailOf(next)]);
+        const d = loginDecision({ signedIn: acct.signedIn, same: acct.same, pageEmail, nextEmail });
+        if (d === 'refuse-key') return send(res, 403, { error: 'That key is not for the 0n3 account signed in on this page.' });
+        if (d === 'refuse-other') return send(res, 403, { error: 'This computer is signed in as someone else.' });
+        if (d === 'ask') {
+          if (signInAsk) return send(res, 409, { error: 'The 0n3 app on this computer is already asking. Answer it there.' });
+          if (!(await askSignIn(nextEmail))) { log(`loopback sign-in declined at the computer for ${nextEmail}`); return send(res, 403, { error: 'Not signed in: on this computer, the 0n3 app was told Not now.' }); }
+        }
+        return send(res, 200, await login(next));
+      }
       if (acct.signedIn && !acct.same) return send(res, 403, { error: 'This computer is signed in to 0n3 as a different person.' });
       if (!acct.signedIn) return send(res, 409, { error: 'This computer is not signed in yet.', loggedIn: false });
       if (url.pathname === '/detect' && req.method === 'GET') return send(res, 200, await detect());
@@ -270,7 +298,7 @@ function takeResume() {
 // terminal, checks the changed files really parse, then restarts and the conversation carries over.
 const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT;
 const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
-const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'agent-runner.mjs', 'package.json']);
+const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'door.mjs', 'agent-runner.mjs', 'package.json']);
 let liveT = 0; const liveChanged = new Set(); const liveEngine = new Set(); let liveBusy = false;
 const parses = (file) => new Promise((ok) => { if (!/\.(m?js|cjs)$/.test(file)) return ok(file.endsWith('.json') ? (() => { try { JSON.parse(readFileSync(join(HERE, file), 'utf8')); return null; } catch (e) { return e.message; } })() : null); execFile(process.execPath, ['--check', join(HERE, file)], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 20_000 }, (err, _o, stderr) => ok(err ? String(stderr || err.message).trim().split('\n').slice(0, 6).join('\n') : null)); });
 async function liveRestartIfWanted() {
@@ -477,7 +505,7 @@ function deepLink(url) {
   togglePanel(true);
 }
 // (the start-screen proof run registers nothing: it must not take the 0n3:// links away from the installed app)
-if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
+if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT && !process.env.ON3_DOOR_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
 app.on('open-url', (e, url) => { e.preventDefault(); if (app.isReady()) deepLink(url); else app.whenReady().then(() => deepLink(url)); });
 if (!process.env.ON3_SPLASH_SHOT && !app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', (e, argv) => { const link = (argv || []).find((a) => String(a).startsWith(`${SCHEME}://`)); if (link) deepLink(link); else togglePanel(true); });
@@ -560,6 +588,30 @@ app.whenReady().then(async () => {
       await makeSplash(); await pause(700);
       const shots = [[12, 'Getting things ready…'], [45, 'Looking for the AI programs on this computer…'], [72, 'Starting your desk…'], [100, 'Ready']];
       for (const [i, [pct, text]] of shots.entries()) { splashSay({ title: process.env.ON3_SPLASH_TITLE || title, version: `v${version}`, pct, text, done: pct === 100 }); await pause(650); writeFileSync(join(dir, `splash-${i + 1}.png`), (await splash.webContents.capturePage()).toPNG()); }
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    app.exit(0); return;
+  }
+  // ON3_DOOR_SHOT=<dir>: prove the loopback door's rules on THIS build (packaged or from source) and nothing else — no tray,
+  // no bubble, no agent, no shim, no on3:// registration. Run with ON3_LOOP_PORT=<free port> and --user-data-dir=<tmp> beside
+  // the installed app. Every probe carries a made-up token, so each is refused before anything happens: no sign-in, no
+  // dialog, no settings file written. Writes door.json, quits.
+  if (process.env.ON3_DOOR_SHOT) {
+    const dir = process.env.ON3_DOOR_SHOT; mkdirSync(dir, { recursive: true });
+    try {
+      const server = startLoopback(); await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
+      const base = `http://127.0.0.1:${LOOP_PORT}`;
+      const probe = async (method, path, headers, body) => { const r = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, allowOrigin: r.headers.get('access-control-allow-origin'), error: (await r.json().catch(() => ({}))).error || null }; };
+      const fake = { 'x-0n3-token': '0n_doorshot_not_a_real_token' };
+      const results = {
+        ...Object.fromEntries(await Promise.all(DEV_ORIGINS.map(async (o) => [`GET /status from Origin ${o}`, await probe('GET', '/status', { Origin: o, ...fake })]))),
+        [`POST /login from Origin ${DEV_ORIGINS[0]}`]: await probe('POST', '/login', { Origin: DEV_ORIGINS[0], ...fake }, { token: '0n_doorshot_other' }),
+        'GET /status from Origin https://evil.example': await probe('GET', '/status', { Origin: 'https://evil.example', ...fake }),
+        'GET /status from 0n3.app without a token': await probe('GET', '/status', { Origin: ON3 }),
+        'OPTIONS /status from 0n3.app': await probe('OPTIONS', '/status', { Origin: ON3 }),
+        'POST /login from 0n3.app, key for another account': await probe('POST', '/login', { Origin: ON3, ...fake }, { token: '0n_doorshot_other' }),
+        'POST /connect from 0n3.app, not this computer\'s account': await probe('POST', '/connect', { Origin: ON3, ...fake }, { key: 'cursor', token: '0n_doorshot_other', mcp: 'https://example.com/mcp' }),
+      };
+      writeFileSync(join(dir, 'door.json'), JSON.stringify({ version, packaged: app.isPackaged, origins: [...LOOP_ORIGINS], mcpFor: { 'https://example.com/mcp': mcpUrl('https://example.com/mcp', ON3), 'https://0n3.app/mcp': mcpUrl('https://0n3.app/mcp', ON3) }, results }, null, 2));
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.exit(0); return;
   }

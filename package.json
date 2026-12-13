@@ -1,7 +1,7 @@
 {
   "name": "0n3-desktop",
   "productName": "0n3",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "0n3 on your desktop: a chat bubble that sits on top of everything and your own AI that does the work.",
   "main": "main.js",
   "type": "module",
@@ -12,9 +12,9 @@
   "scripts": {
     "start": "electron .",
     "live": "electron .",
-    "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win",
-    "dist": "electron-builder --mac --win",
+    "dist:mac": "node scripts/check-route-auth.mjs && electron-builder --mac",
+    "dist:win": "node scripts/check-route-auth.mjs && electron-builder --win",
+    "dist": "node scripts/check-route-auth.mjs && electron-builder --mac --win",
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
@@ -39,6 +39,7 @@
       "app.js",
       "term-session.mjs",
       "history.mjs",
+      "door.mjs",
       "engines.mjs",
       "ai-setup.mjs",
       "updater.mjs",
