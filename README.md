@@ -27,6 +27,18 @@ npm install
 npm start          # run it here
 npm test           # unit tests + the route guard (scripts/check-route-auth.mjs)
 npm run dist       # build the installers into dist/
+node scripts/release-sign.mjs sums <x.y.z>   # dist/0n3-checksums.json: upload it with every release
 ```
+
+**Updates are checked before they replace the app (0.12.1).** Update now downloads the new build, then checks it against
+the release's `0n3-checksums.json` (sha256 and size per file) before anything is swapped. `updater.mjs` has two pins, both
+empty today, so current builds keep updating — and the app logs, on every start and every update, that updates are NOT
+signed:
+
+- `UPDATE_KEYS` — once a release key is pinned (`node scripts/release-sign.mjs keygen <file>`, keep the file offline), a
+  release without a checksums file signed by that key is refused. Sign each release with
+  `DESKTOP_RELEASE_SIGNING_KEY_FILE=<file> node scripts/release-sign.mjs sums <x.y.z>`.
+- `MAC_TEAM_ID` — once the app is signed with an Apple Developer ID (`build.mac.identity`), set the Team ID and a Mac
+  update must pass `codesign --verify --deep --strict` with that TeamIdentifier.
 
 Source license: BUSL-1.1 (RocketOpp LLC). The desk agent and its protocol are documented at https://0n3.app/developers.
