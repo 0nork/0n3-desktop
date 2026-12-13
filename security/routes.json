@@ -1,6 +1,6 @@
 {
   "note": "Every way into the 0n3 desktop app, who may use it, and why. scripts/check-route-auth.mjs fails npm test and every dist build when main.js has a way in that is not listed here, or a non-public one with no check. user = the sender is checked (IPC: the 0n3.app page or the app's own windows; loopback: Origin 0n3.app + a 0n token whose account is the one this computer is signed in as). public = no account check, with the reason it is safe.",
-  "measured": "2026-12-13 from main.js 0.11.0+",
+  "measured": "2026-12-13 from main.js 0.12.0",
   "markers": {
     "user": ["fromOurPage\\(e\\)", "fromApp\\(e\\)", "new URL\\(ON3\\)\\.origin", "loginDecision\\("]
   },
@@ -40,6 +40,12 @@
     "ipc term:attach": { "access": "user", "why": "fromApp: describes files the person dropped onto the terminal." },
     "ipc term:jobs": { "access": "user", "why": "fromApp: loads 0n3.app/chat in the panel." },
     "ipc panel:terminal": { "access": "user", "why": "fromOurPage: back to the app's own terminal page." },
+    "ipc keep:state": { "access": "user", "why": "fromApp: Settings reads the keep answers (keep.mjs) and what is true now (in Applications, open at login, Dock, shortcut). No keys, no paths beyond the person's own." },
+    "ipc keep:set": { "access": "user", "why": "fromApp: the person changes one keep answer in Settings (open at login, Dock, desktop shortcut, move to Applications) or asks the questions again. Values are checked against keep.mjs QUESTIONS and yes/no." },
+    "ipc sessions:list": { "access": "user", "why": "fromApp: main reads GET 0n3.app/api/sessions, /api/me and /api/leftoff with this computer's own key and hands the page the answer, never the key; plus this computer's terminal, helper and kept conversations." },
+    "ipc sessions:page": { "access": "user", "why": "fromApp: one where-we-left-off page of the person's own account, read with this computer's key (GET /api/leftoff/<name>, URL-encoded)." },
+    "ipc full:open": { "access": "user", "why": "fromApp: open the full window, go back to the small window, or switch full screen." },
+    "ipc full:web": { "access": "user", "why": "fromApp AND the sender is the full window itself: shows one of a fixed list of 0n3.app pages (WEB_PAGES) in its content area, in a view with no bridge (view-preload.cjs exposes only on3window = { full: true })." },
 
     "app open-url": { "access": "public", "why": "Any app or page can open an on3:// link. Only on3://setup does anything beyond showing the panel, and that only loads 0n3.app/chat?setup=1; no data from the link is used." },
     "app second-instance": { "access": "public", "why": "Starting the app again shows the panel or follows an on3:// link through the same deepLink() as open-url." }

@@ -159,7 +159,7 @@ export class BotEngine {
     if (!c.token) { done('Sign in to 0n3 first: open "Jobs & phone" above and sign in. Then come back here.'); return false; }
     this.ctl = new AbortController();
     try {
-      const r = await fetch(`${base()}/api/bot/chat`, { method: 'POST', signal: this.ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c.token}` }, body: JSON.stringify({ message: msg, history: this.history }) });
+      const r = await fetch(`${base()}/api/bot/chat`, { method: 'POST', signal: this.ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c.token}`, 'X-0n3-Client': '0n3-desktop' }, body: JSON.stringify({ message: msg, history: this.history }) }); // the Bot is this app: one Desktop app session on 0n3
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d.ok === false) { done(botError(d, r.status)); return false; }
       this.emit({ t: 'ready', model: `${d.bot || '0n3 Bot'}${d.provider ? ` · ${d.provider}` : ''}`, tools: null, mcp: ['0n3:connected'] });

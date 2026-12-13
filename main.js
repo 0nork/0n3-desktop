@@ -12,7 +12,7 @@
  * code `0n3 desk login` uses, and never shown again. Claude Code's turns call `0n3 desk ask/note/done`; there is no global
  * 0n3 command here, so the app writes a shim at ~/.0n/bin/0n3 that runs the bundled cli.js with this app's own Node.
  */
-import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, screen, nativeImage, dialog } from 'electron';
+import { app, BrowserWindow, WebContentsView, Tray, Menu, globalShortcut, ipcMain, shell, screen, nativeImage, dialog } from 'electron';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync, unlinkSync, readFileSync, copyFileSync, statSync, watch, utimesSync } from 'node:fs';
@@ -24,6 +24,7 @@ import { History, newId } from './history.mjs';
 import * as ai from './ai-setup.mjs';
 import * as updater from './updater.mjs';
 import { loopOrigins, mcpUrl, loginDecision, DEV_ORIGINS } from './door.mjs';
+import * as keep from './keep.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // electron-builder leaves node_modules and the runner outside app.asar (asarUnpack) so a child Node process can read them.
@@ -31,6 +32,8 @@ const UNPACKED = HERE.replace(/app\.asar(?=[\\/]|$)/, 'app.asar.unpacked');
 const PKG = join(UNPACKED, 'node_modules', '0nmcp');
 const RUNNER = join(UNPACKED, 'agent-runner.mjs');
 const PRELOAD = join(HERE, 'preload.cjs');
+// The 0n3.app pages inside the full window get this one instead: no way into the app, only window.on3window = { full: true }.
+const VIEW_PRELOAD = join(HERE, 'view-preload.cjs');
 const ON3 = (process.env.ON3_URL || 'https://0n3.app').replace(/\/$/, '');
 const HOME = os.homedir();
 const LOG = join(HOME, '.0n', 'desk', 'app.log');
@@ -41,6 +44,9 @@ const APP = join(HERE, 'app.html');
 // The app's own installer for the AI programs (ai-setup.mjs): it fetches the official Node.js into ~/.0n/ai once and
 // installs with that, so a computer with no Node, no npm and no terminal knowledge still gets Claude Code, Codex and Gemini CLI.
 const AI = setAiContext(process.env.ON3_AI_CLEAN ? { extraDirs: [] } : {}); // ON3_AI_CLEAN: a proof run that sees only the PATH and the app's own installs
+// PROOF RUNS of 0.12.0 (keep, the full window, sessions): no shim, no loopback door, no on3:// links, no global shortcuts, no
+// AI installs and no real move / login item / shortcut. Run them with HOME=<tmp>, ON3_NO_AGENT=1 and --user-data-dir=<tmp>.
+const PROOF = !!(process.env.ON3_KEEP_SHOT || process.env.ON3_FULL_SHOT);
 
 const log = (s) => { try { mkdirSync(dirname(LOG), { recursive: true }); appendFileSync(LOG, `${new Date().toISOString()} ${s}\n`); } catch { /* */ } };
 let deskMod = null;
@@ -118,18 +124,19 @@ async function login(token) {
   const cfg = { ...prev, url: ON3, token, machine: prev.machine || os.hostname().replace(/\.local$/, ''), agent: AGENTS[prev.agent] ? prev.agent : 'claude_code' };
   const me = await client(cfg).call('/api/x/whoami');
   if (me.error) throw new Error(me.error);
-  saveConfig(cfg);
+  saveConfig(cfg); myTokenId = null; // Sessions asks again which key this computer now has
   await client(cfg).call('/api/desk/hello', { method: 'POST', body: JSON.stringify({ machine: cfg.machine, agent: cfg.agent, version: `desktop-${app.getVersion()}` }) }).catch(() => {});
   log(`signed in as ${me.account?.email || me.email || '?'} machine ${cfg.machine}`);
   await startAgent();
   setTimeout(() => provision('sign-in'), 500);
+  setTimeout(() => keepQuestions({ skip: ['move'] }).catch((e) => log(`keep: ${e.message}`)), 5000); // now that it is signed in
   return status();
 }
 async function signOut() {
   stopAgent();
   const { CONFIG } = await deskAgent();
   try { unlinkSync(CONFIG); } catch { /* */ }
-  refreshTray();
+  myTokenId = null; refreshTray();
 }
 
 // ── first-run setup: find the AIs on this computer, put 0n3 inside each ─────────
@@ -259,7 +266,10 @@ function startLoopback() {
 }
 
 // ── windows ──────────────────────────────────────────────────────────────────
-let bubble = null; let panel = null; let tray = null;
+let bubble = null; let panel = null; let tray = null; let fullWin = null; let fullView = null; let fullViewPage = null; let fullViewOn = false;
+/** The app's own windows that show app.html right now: the corner panel and the full window (0.12.0). */
+const appWindows = () => [panel, fullWin].filter((w) => w && !w.isDestroyed() && isAppUrl(w.webContents.getURL()));
+const toApp = (channel, o) => { for (const w of appWindows()) { try { w.webContents.send(channel, o); } catch { /* closing */ } } };
 // THE TERMINAL (2026-11-24): the panel opens on app.html — this app's own terminal, one live Claude session (term-session.mjs).
 // The 0n3.app chat (jobs, the phone, alerts) is one tab away; the panel loads it and comes back with on3desktop.terminal().
 // Every transcript event is also kept here (TermLog), so the window can draw the conversation again after it reloads.
@@ -269,7 +279,8 @@ const termLog = new TermLog();
 const history = new History(); let convoId = newId(); let keepT = null;
 function keepConvo() { clearTimeout(keepT); keepT = null; try { history.save(convoId, { events: termLog.all({ closeOpen: true }), term: term.snapshot() }); } catch (e) { log(`conversation not kept: ${e.message}`); } }
 const keepSoon = () => { clearTimeout(keepT); keepT = setTimeout(keepConvo, 600); };
-const sendTerm = (o) => { termLog.add(o); if (['done', 'shelldone', 'setupdone', 'error'].includes(o?.t)) keepSoon(); if (o?.t === 'done' || o?.t === 'shelldone' || o?.t === 'exit') setTimeout(() => liveRestartIfWanted(), 400); if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('term:event', o); };
+const sendTerm = (o) => { termLog.add(o); if (['done', 'shelldone', 'setupdone', 'error'].includes(o?.t)) keepSoon(); if (o?.t === 'done' || o?.t === 'shelldone' || o?.t === 'exit') setTimeout(() => liveRestartIfWanted(), 400); if (o?.t === 'turn' || o?.t === 'shell') lastAsk = { s: String(o.s || ''), at: Date.now() }; toApp('term:event', o); };
+let lastAsk = null; // the last thing typed into this computer's terminal, for Sessions ("This computer")
 const term = new TermSession(sendTerm);
 
 // ── THE CONVERSATION SURVIVES A RESTART (2026-11-25) ──────────────────────────────────────────────────────────────────
@@ -296,9 +307,9 @@ function takeResume() {
 // window shows (app.html, app.js, looks.js, bubble.html, assets) reloads that window at once. A change to the app's own
 // engine (main.js, the terminal, the AI setup) needs the app to start again: it waits until nothing is running in the
 // terminal, checks the changed files really parse, then restarts and the conversation carries over.
-const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT;
-const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
-const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'door.mjs', 'agent-runner.mjs', 'package.json']);
+const LIVE = !app.isPackaged && !process.env.ON3_NO_LIVE && !process.env.ON3_SPLASH_SHOT && !process.env.ON3_SMOKE && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT && !PROOF;
+const PAGE_FILES = new Set(['app.html', 'app.js', 'looks.js', 'sessions-view.js']); const BUBBLE_FILES = new Set(['bubble.html', 'looks.js']);
+const ENGINE_FILES = new Set(['main.js', 'preload.cjs', 'view-preload.cjs', 'term-session.mjs', 'engines.mjs', 'ai-setup.mjs', 'updater.mjs', 'door.mjs', 'keep.mjs', 'agent-runner.mjs', 'package.json']);
 let liveT = 0; const liveChanged = new Set(); const liveEngine = new Set(); let liveBusy = false;
 const parses = (file) => new Promise((ok) => { if (!/\.(m?js|cjs)$/.test(file)) return ok(file.endsWith('.json') ? (() => { try { JSON.parse(readFileSync(join(HERE, file), 'utf8')); return null; } catch (e) { return e.message; } })() : null); execFile(process.execPath, ['--check', join(HERE, file)], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 20_000 }, (err, _o, stderr) => ok(err ? String(stderr || err.message).trim().split('\n').slice(0, 6).join('\n') : null)); });
 async function liveRestartIfWanted() {
@@ -322,14 +333,16 @@ function startLive() {
       const list = [...liveChanged]; liveChanged.clear();
       const engine = list.filter((x) => ENGINE_FILES.has(x)); const assets = list.some((x) => x.startsWith('assets/'));
       if (engine.length) { engine.forEach((x) => liveEngine.add(x)); log(`live: ${engine.join(', ')} changed, restart when the terminal is idle`); liveRestartIfWanted(); return; }
-      if ((assets || list.some((x) => PAGE_FILES.has(x))) && panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) { log(`live: reloaded the window for ${list.join(', ')}`); panel.webContents.reloadIgnoringCache(); }
+      if (assets || list.some((x) => PAGE_FILES.has(x))) for (const w of appWindows()) { log(`live: reloaded the window for ${list.join(', ')}`); w.webContents.reloadIgnoringCache(); }
       if ((assets || list.some((x) => BUBBLE_FILES.has(x))) && bubble && !bubble.isDestroyed()) bubble.webContents.reloadIgnoringCache();
     }, 180);
   };
   try { watch(HERE, { recursive: true }, (_ev, name) => hit(name)); log(`live edit on: ${HERE}`); } catch (e) { log(`live edit could not watch ${HERE}: ${e.message}`); }
 }
 const isAppUrl = (u) => { try { return new URL(u).protocol === 'file:' && decodeURIComponent(new URL(u).pathname).endsWith('/app.html'); } catch { return false; } };
-const fromApp = (e) => e.sender === panel?.webContents && isAppUrl(e.senderFrame?.url || e.sender.getURL());
+// The app's own page: app.html in the corner panel or in the full window (0.12.0) — that exact window, and a file URL. The
+// 0n3.app pages shown inside the full window are other webContents with no bridge (view-preload.cjs), so they never pass.
+const fromApp = (e) => (e.sender === panel?.webContents || e.sender === fullWin?.webContents) && isAppUrl(e.senderFrame?.url || e.sender.getURL());
 const fromOurPage = (e) => { try { return new URL(e.senderFrame?.url || e.sender.getURL()).origin === new URL(ON3).origin || e.sender === bubble?.webContents || fromApp(e); } catch { return false; } };
 
 // ── YOUR AIs, SET UP FOR YOU (0.8.0, Mike 2026-11-25) ─────────────────────────────────────────────────────────────────
@@ -337,7 +350,9 @@ const fromOurPage = (e) => { try { return new URL(e.senderFrame?.url || e.sender
 // At start, after sign-in and each time the window is opened (at most every 5 minutes): ask 0n3 which of the three the
 // person connected, install the matching program if it is not on this computer, and sign it in with the connected key.
 // A browser sign-in is never opened by the app on its own: that waits for the person to click the AI's name.
-const on3Get = async (path) => { const { loadConfig } = await deskAgent(); const cfg = loadConfig(); if (!cfg?.token) return { status: 0, body: null }; const r = await fetch(`${ON3}${path}`, { headers: { Authorization: `Bearer ${cfg.token}` }, signal: AbortSignal.timeout(20_000) }); return { status: r.status, body: await r.json().catch(() => null) }; };
+// X-0n3-Client (0.12.0): 0n3 files this app's own calls under ONE session, "Desktop app" (sessions.js), instead of a nameless
+// Node client beside the desk helper's.
+const on3Get = async (path) => { const { loadConfig } = await deskAgent(); const cfg = loadConfig(); if (!cfg?.token) return { status: 0, body: null }; const r = await fetch(`${ON3}${path}`, { headers: { Authorization: `Bearer ${cfg.token}`, 'X-0n3-Client': '0n3-desktop' }, signal: AbortSignal.timeout(20_000) }); return { status: r.status, body: await r.json().catch(() => null) }; };
 let provT = 0; let provBusy = false; let provAgain = false; let keysAsked = 0;
 function takeKeys(keys, from) { const next = ai.saveKeys(AI, keys || {}); log(`ai keys from ${from}: ${Object.entries(next).filter(([, v]) => v).map(([k]) => k).join(', ') || 'none'}`); return next; }
 /** The keys can only be read by the person's own sign-in. A helper key made before 0.8.0 cannot: the signed-in 0n3 page hands them over instead. */
@@ -349,6 +364,7 @@ function askPageForKeys() {
   setTimeout(() => { if (!w.isDestroyed()) w.destroy(); }, 40_000);
 }
 async function provision(why = 'start') {
+  if (PROOF) return; // a proof run installs and signs in nothing
   if (provBusy) { if (why !== 'open') provAgain = true; return; }
   if (why === 'open' && Date.now() - provT < 5 * 60_000) return;
   provBusy = true; provT = Date.now();
@@ -392,7 +408,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // ── UPDATE NOW (0.7.0, updater.mjs) ───────────────────────────────────────────────────────────────────────────────────
 let upd = { available: false, current: app.getVersion() }; let updBusy = false;
 const updView = () => ({ ...upd, current: app.getVersion(), busy: updBusy, live: LIVE ? HERE.replace(HOME, '~') : null });
-const updSay = (o) => { try { if (panel && !panel.isDestroyed() && isAppUrl(panel.webContents.getURL())) panel.webContents.send('app:update', o); } catch { /* closing */ } };
+const updSay = (o) => toApp('app:update', o);
 async function checkForUpdate() {
   if (updBusy) return updView();
   try { upd = await updater.check({ current: app.getVersion() }); } catch (e) { upd = { available: false, current: app.getVersion(), error: e.message }; }
@@ -423,7 +439,7 @@ async function installUpdate() {
 function makeBubble() {
   const { workArea } = screen.getPrimaryDisplay();
   bubble = new BrowserWindow({ width: BUBBLE, height: BUBBLE, x: workArea.x + workArea.width - BUBBLE - 24, y: workArea.y + workArea.height - BUBBLE - 24, frame: false, transparent: true, alwaysOnTop: true, resizable: false, movable: true, skipTaskbar: true, hasShadow: false, show: false, webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
-  bubble.setAlwaysOnTop(true, 'screen-saver'); bubble.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  bubble.setAlwaysOnTop(true, 'screen-saver'); bubble.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); // A10: the Dock has one owner (dockPolicy)
   bubble.loadFile(join(HERE, 'bubble.html'));
   bubble.once('ready-to-show', () => bubble.show());
   bubble.on('moved', placePanel);
@@ -431,12 +447,13 @@ function makeBubble() {
 }
 function makePanel() {
   panel = new BrowserWindow({ width: PANEL.w, height: PANEL.h, minWidth: 340, minHeight: 420, frame: false, alwaysOnTop: true, resizable: true, skipTaskbar: true, show: false, backgroundColor: '#0c0e0c', webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
-  panel.setAlwaysOnTop(true, 'floating'); panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  panel.setAlwaysOnTop(true, 'floating'); panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   panel.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   // the panel shows only 0n3 pages; a link elsewhere opens in the person's browser
   panel.webContents.on('will-navigate', (e, url) => { if (isAppUrl(url)) return; if (new URL(url).origin !== new URL(ON3).origin) { e.preventDefault(); shell.openExternal(url); } });
   panel.loadFile(APP);
   panel.on('closed', () => { panel = null; miniFrom = null; });
+  panel.on('focus', keepOnFocus); // keep questions that wait for the person to come to 0n3
 }
 function placePanel() {
   if (!panel || !bubble) return;
@@ -470,6 +487,267 @@ function togglePanel(force) {
   if (show) { placePanel(); panel.show(); panel.focus(); provision('open'); } else panel.hide();
 }
 
+// ── KEEP 0n3 ON THIS COMPUTER (0.12.0, keep.mjs) ───────────────────────────────────────────────────────────────────────
+// On first run it asks, one question at a time, and remembers each answer (~/.0n/desk/keep.json): macOS — move to
+// Applications, open at login, show in the Dock (and how to keep it there); Windows — open at login, a desktop shortcut, how
+// to pin to the taskbar. Asked only by the downloaded app, only while the terminal is idle, never twice. Settings shows every
+// answer and changes it. A proof run (ON3_KEEP_SHOT) answers from ON3_KEEP_ANSWERS and does none of the real changes.
+const KEEP_FILE = keep.keepFile();
+let keepState = keep.read(KEEP_FILE);
+const keepSave = () => { try { keep.save(KEEP_FILE, keepState); } catch (e) { log(`keep: not saved: ${e.message}`); } };
+const keepDid = []; // proof runs: what would have been changed
+// a proof run, or a run from the source folder (it would register Electron itself at login), changes nothing on the computer
+const keepSide = (what, fn) => { if (PROOF || !app.isPackaged) { keepDid.push(what); log(`keep: not done here (${PROOF ? 'proof run' : 'run from source'}): ${what}`); return true; } try { fn(); return true; } catch (e) { log(`keep: ${what} failed: ${e.message}`); return false; } };
+const loginSettings = () => { try { return app.getLoginItemSettings(keep.loginQuery()); } catch { return {}; } };
+const shortcutFile = () => (WIN ? keep.shortcutPath(app.getPath('desktop')) : null);
+function keepFacts() {
+  if (process.env.ON3_KEEP_FACTS) { try { return JSON.parse(process.env.ON3_KEEP_FACTS); } catch { /* fall through to measured */ } }
+  let inApplications; if (process.platform === 'darwin') { try { inApplications = app.isInApplicationsFolder(); } catch { /* */ } }
+  return { packaged: app.isPackaged, inApplications, loginOn: keep.loginIsOn(loginSettings(), process.platform), shortcutExists: WIN ? existsSync(shortcutFile()) : false };
+}
+/**
+ * The Dock has ONE owner (security review A10): shown when the person said yes, or while the full window is open.
+ * macOS (Electron browser_mac.mm) ignores a hide that comes within one second of a show, so a full window opened and closed
+ * quickly would leave the icon up; when the Dock should be hidden, it is looked at once more after that second.
+ */
+let dockT = null;
+function dockPolicy(again = true) {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  clearTimeout(dockT); dockT = null;
+  const want = keep.dockVisible({ platform: 'darwin', state: keepState, fullOpen: !!(fullWin && !fullWin.isDestroyed()) });
+  try { if (want && !app.dock.isVisible()) Promise.resolve(app.dock.show()).catch(() => {}); else if (!want && app.dock.isVisible()) app.dock.hide(); } catch (e) { log(`dock: ${e.message}`); }
+  if (!want && again) dockT = setTimeout(() => { dockT = null; try { if (app.dock.isVisible()) dockPolicy(false); } catch { /* quitting */ } }, 1100);
+}
+/** The copy of 0n3 already in Applications, if any (its version, for the move's conflict rule). */
+function installedVersion() {
+  try { return (/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync('/Applications/0n3.app/Contents/Info.plist', 'utf8')) || [])[1] || null; } catch { return null; }
+}
+/**
+ * Windows: remove every run-key entry for THIS 0n3 under another name. Up to 0.11 the tray's toggle wrote one under
+ * Electron's default name (electron.app.0n3); 0.12 writes and deletes only keep.APP_ID, so without this, "off" would delete a
+ * value that is not there and 0n3 would keep opening at login.
+ */
+function dropOtherLoginEntries() { if (WIN) for (const it of keep.otherLoginEntries(loginSettings())) app.setLoginItemSettings({ openAtLogin: false, name: it.name }); }
+/** Windows, once at start: an enabled entry left by 0.11 or earlier becomes ours (APP_ID, with LOGIN_ARG so that start is quiet). */
+function moveOldLoginEntry() {
+  if (!WIN || PROOF || !app.isPackaged) return;
+  const old = keep.otherLoginEntries(loginSettings()); if (!old.length) return;
+  const on = old.some((it) => it.enabled !== false);
+  keepSide(`login entry from an earlier 0n3 (${old.map((it) => it.name).join(', ')}) → ${keep.APP_ID}${on ? '' : ' (it was switched off, so it is only removed)'}`, () => { dropOtherLoginEntries(); if (on) app.setLoginItemSettings(keep.loginOptions(true)); });
+}
+// Set when this copy has moved itself into Applications: Electron starts the moved copy once this one has quit (after a
+// short delay, not at once), so nothing more may start here, and the resume file is the moved copy's to read.
+let movingAway = false;
+/** Do what an answer means. Returns words for the person when there is something more to say. */
+function keepApply(id, answer) {
+  if (id === 'move' && answer === 'yes') {
+    const inst = installedVersion();
+    if (inst && keep.versionNewer(inst, app.getVersion())) return `A newer 0n3 (${inst}) is already in your Applications folder. Open that one; this copy can go in the Trash.`;
+    // what is on the screen goes with it: written just before the move, taken away again if the move does not happen
+    const saved = !PROOF && saveResume('0n3 moved itself to your Applications folder. The conversation carried over.');
+    let ok = false; let conflict = null;
+    keepSide('move to Applications', () => { ok = app.moveToApplicationsFolder({ conflictHandler: (type) => { conflict = type; return keep.moveConflict(type, { installed: installedVersion(), mine: app.getVersion() }); } }); });
+    if (PROOF) return null;
+    // no move, or the copy already in Applications was open and came forward instead (it never reads this file): no note left behind
+    if (!ok || conflict === 'existsAndRunning') { if (saved) { try { unlinkSync(RESUME_FILE); } catch { /* */ } } }
+    if (!ok) return '0n3 could not move itself. Drag 0n3 into your Applications folder in Finder; nothing else changes.';
+    movingAway = true; log(`keep: moved to Applications${conflict ? ` (${conflict})` : ''}; this copy quits`);
+    return null;
+  }
+  if (id === 'login') {
+    keepSide(`open at login: ${answer}`, () => { app.setLoginItemSettings(keep.loginOptions(answer === 'yes')); dropOtherLoginEntries(); }); // on is ours alone; off is off
+    const w = keep.loginWords(loginSettings(), process.platform); refreshTray();
+    return answer === 'yes' && !PROOF && (w.waiting || !w.on) ? w.text : null;
+  }
+  if (id === 'dock') { dockPolicy(); return answer === 'yes' ? keep.howTo('dock', 'darwin') : null; }
+  if (id === 'shortcut') {
+    const f = shortcutFile(); if (!f) return null;
+    if (answer === 'yes') keepSide('desktop shortcut', () => { if (!shell.writeShortcutLink(f, 'create', keep.shortcutDetails(process.execPath))) throw new Error('Windows did not make the shortcut'); });
+    else keepSide('remove desktop shortcut', () => { if (existsSync(f)) unlinkSync(f); });
+    return null;
+  }
+  return null;
+}
+/** One plain system question. A proof run answers from ON3_KEEP_ANSWERS ("move=no,login=yes,dock=yes") and writes it down. */
+const keepAsked = [];
+async function keepAsk(id) {
+  const q = keep.QUESTIONS[id];
+  if (PROOF) {
+    const said = Object.fromEntries(String(process.env.ON3_KEEP_ANSWERS || '').split(',').map((x) => x.split('=').map((y) => y.trim())).filter(([k]) => k));
+    const answer = q.how ? 'shown' : said[id] === 'yes' ? 'yes' : 'no'; keepAsked.push({ id, message: q.message, detail: q.detail, buttons: q.how ? [q.yes] : [q.yes, q.no], answer }); return answer;
+  }
+  // The move is asked the moment the person opens 0n3, so it may come forward. The rest are asked only while a 0n3 window
+  // has the keyboard (keepQuestions waits for that): never over another app, where a Return meant for it would answer here.
+  try { app.focus(id === 'move' ? { steal: true } : undefined); } catch { /* */ }
+  // Return / Enter picks the safe button: what is remembered must be a choice, not a stray keystroke
+  const r = await dialog.showMessageBox({ type: q.how ? 'info' : 'question', buttons: q.how ? [q.yes] : [q.yes, q.no], defaultId: q.how ? 0 : 1, cancelId: q.how ? 0 : 1, noLink: true, title: q.title, message: q.message, detail: q.detail, icon: nativeImage.createFromPath(join(HERE, 'assets', 'bubble.png')) });
+  return q.how ? 'shown' : r.response === 0 ? 'yes' : 'no';
+}
+const keepSay = async (text) => { if (!text) return; if (PROOF) { keepAsked.push({ said: text }); return; } try { app.focus(); } catch { /* */ } await dialog.showMessageBox({ type: 'info', buttons: ['OK'], noLink: true, title: '0n3', message: 'Keep 0n3 handy', detail: text }); }; // right after an answer: 0n3 is the app in front already
+let keepBusy = false; let askT = null; let keepWait = null;
+/** A 0n3 window (the corner panel or the full window) has the keyboard. */
+const ourWindowFocused = () => [panel, fullWin].some((w) => w && !w.isDestroyed() && w.isVisible() && w.isFocused());
+/** A 0n3 window got the keyboard: questions that were waiting for that are asked now (after a moment, so it is not a jump). */
+function keepOnFocus() {
+  if (!keepWait || keepBusy || movingAway) return;
+  const o = keepWait; clearTimeout(askT);
+  askT = setTimeout(() => { if (ourWindowFocused()) keepQuestions(o).catch((e) => log(`keep: ${e.message}`)); }, 1500);
+}
+/**
+ * Ask what is still unanswered, one at a time. The move is asked on its own before start-up (it restarts the app); the rest
+ * after the corner button is up, while nothing runs in the terminal, this computer is signed in and a 0n3 window has the
+ * keyboard (or it waits). Returns 'moving' when this copy has moved itself and is quitting.
+ */
+async function keepQuestions({ only = null, skip = [] } = {}) {
+  if (movingAway) return 'moving';
+  if (keepBusy || (!app.isPackaged && !PROOF)) return; // run from the source folder: never moved, never registered at login
+  clearTimeout(askT); keepBusy = true; keepWait = null;
+  try {
+    keepState = keep.seed(keepState, { platform: process.platform, facts: keepFacts() }); keepSave();
+    for (;;) {
+      const id = keep.next(keepState, { platform: process.platform, facts: keepFacts(), only, skip });
+      if (!id) return;
+      if (id !== 'move' && !PROOF) {
+        if (!term.idle || agentState === 'not signed in') { askT = setTimeout(() => keepQuestions({ only, skip }), 60_000); return; } // later, never in the middle of something
+        if (!ourWindowFocused()) { keepWait = { only, skip }; return; } // when the person next comes to 0n3 (keepOnFocus)
+      }
+      const answer = await keepAsk(id);
+      keepState = keep.record(keepState, id, answer); keepSave(); log(`keep: ${id} → ${answer}`);
+      await keepSay(keepApply(id, answer));
+      if (movingAway) return 'moving'; // the moved copy starts and carries on
+      await pause(PROOF ? 50 : 700);
+    }
+  } finally { keepBusy = false; }
+}
+/** For Settings: every answer and what is true now, in words. */
+function keepView() {
+  const facts = keepFacts(); const ls = loginSettings();
+  return {
+    platform: process.platform, packaged: !!facts.packaged, answers: keepState.answers,
+    inApplications: facts.inApplications ?? null, login: keep.loginWords(ls, process.platform),
+    dock: process.platform === 'darwin' ? { shown: !!app.dock?.isVisible(), how: keep.howTo('dock', 'darwin'), tradeoff: keep.DOCK_TRADEOFF } : null,
+    shortcut: WIN ? { exists: !!facts.shortcutExists } : null,
+    taskbar: WIN ? keep.howTo('taskbar', 'win32') : null,
+    questions: Object.fromEntries(keep.questionsFor(process.platform).map((id) => [id, keep.QUESTIONS[id].message])),
+  };
+}
+/** Settings changed one answer (or "Ask me these again"). */
+async function keepSet(id, value) {
+  if (id === 'again') { keepState = keep.reset(); keepSave(); log('keep: asked to ask again'); dockPolicy(); setTimeout(() => keepQuestions({ skip: ['move'] }), 300); return keepView(); }
+  if (!keep.QUESTIONS[id] || !['yes', 'no'].includes(value)) return keepView();
+  if (id === 'move' && value === 'yes' && !(keepFacts().packaged && keepFacts().inApplications === false)) return keepView();
+  keepState = keep.record(keepState, id, value, { how: 'settings' }); keepSave(); log(`keep: ${id} → ${value} (Settings)`);
+  const say = keepApply(id, value);
+  if (movingAway) return null; // this copy is quitting; the moved one opens
+  if (say && id !== 'dock') await keepSay(say);
+  return keepView();
+}
+
+// ── THE FULL WINDOW (0.12.0, D3) ───────────────────────────────────────────────────────────────────────────────────────
+// A normal window with a menu rail, laid out like 0n3.app: Chat (this terminal), Sessions, Projects, History, Commands, Jobs &
+// phone and Where we left off (0n3.app pages shown in the window), Settings. ⌘⇧0 / Ctrl+Shift+0, the tray, the ⤢ button in the
+// corner panel or View → Open the full window. It can go full screen. While it is open, 0n3 is in the Dock.
+// The 0n3.app pages are a WebContentsView with view-preload.cjs: no bridge into the app (A11), only on3window = { full: true }
+// so their links stay in the window. They show only 0n3.app; any other link opens in the person's browser.
+const WEB_PAGES = { chat: '/chat?embed=1', leftoff: '/left-off?embed=1' };
+function makeFull() {
+  const { workArea } = screen.getPrimaryDisplay(); const w = Math.min(1320, workArea.width - 60); const h = Math.min(880, workArea.height - 40);
+  fullWin = new BrowserWindow({ width: w, height: h, x: Math.round(workArea.x + (workArea.width - w) / 2), y: Math.round(workArea.y + (workArea.height - h) / 2), minWidth: 820, minHeight: 540, show: false, title: '0n3', backgroundColor: '#0a0d0a', fullscreenable: true, ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } } : { autoHideMenuBar: true }), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
+  const win = fullWin;
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e, url) => { if (isAppUrl(url)) return; e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); });
+  win.loadFile(APP, { query: { view: 'full' } });
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) { win.show(); win.focus(); } });
+  const say = () => toApp('full:state', fullState());
+  win.on('enter-full-screen', () => { log('full window: full screen'); say(); }); win.on('leave-full-screen', say);
+  win.on('focus', keepOnFocus);
+  win.on('closed', () => { if (fullWin === win) { try { fullView?.webContents.close(); } catch { /* gone */ } fullWin = null; fullView = null; fullViewPage = null; fullViewOn = false; } dockPolicy(); });
+  dockPolicy();
+  return win;
+}
+const fullState = () => ({ open: !!(fullWin && !fullWin.isDestroyed()), screen: !!(fullWin && !fullWin.isDestroyed() && fullWin.isFullScreen()) });
+function openFull() {
+  if (!fullWin || fullWin.isDestroyed()) makeFull(); else { if (fullWin.isMinimized()) fullWin.restore(); fullWin.show(); fullWin.focus(); }
+  if (panel && !panel.isDestroyed() && panel.isVisible()) panel.hide(); // one place to talk at a time
+  return fullState();
+}
+function closeFull() { if (fullWin && !fullWin.isDestroyed()) fullWin.close(); return { open: false, screen: false }; }
+const toggleFull = () => (fullWin && !fullWin.isDestroyed() && fullWin.isVisible() && fullWin.isFocused() ? closeFull() : openFull());
+/** Show one 0n3.app page in the full window's content area (the page tells main where that area is), or hide it. */
+function fullWeb(o) {
+  if (!fullWin || fullWin.isDestroyed()) return false;
+  const page = o && Object.hasOwn(WEB_PAGES, o.page) ? o.page : null;
+  if (!page) { if (fullView) fullView.setVisible(false); fullViewOn = false; return true; }
+  if (!fullView) {
+    fullView = new WebContentsView({ webPreferences: { preload: VIEW_PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
+    fullView.setBackgroundColor('#0a0d0a');
+    const wc = fullView.webContents; const ours = (u) => { try { return new URL(u).origin === new URL(ON3).origin; } catch { return false; } };
+    wc.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+    wc.on('will-navigate', (e, url) => { if (ours(url)) return; e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); });
+    wc.on('will-redirect', (e, url) => { if (!ours(url)) e.preventDefault(); });
+    fullWin.contentView.addChildView(fullView);
+  }
+  if (fullViewPage !== page) { fullViewPage = page; fullView.webContents.loadURL(`${ON3}${WEB_PAGES[page]}`).catch((e) => log(`full window: ${page} did not load: ${e.message}`)); }
+  const r = o.rect || {}; const n = (v) => Math.max(0, Math.round(Number(v) || 0));
+  const [cw, ch] = fullWin.getContentSize();
+  fullView.setBounds({ x: Math.min(n(r.x), cw), y: Math.min(n(r.y), ch), width: Math.min(n(r.width), cw), height: Math.min(n(r.height), ch) });
+  fullView.setVisible(true); fullViewOn = true;
+  return true;
+}
+
+// ── SESSIONS (0.12.0, D2) ──────────────────────────────────────────────────────────────────────────────────────────────
+// GET 0n3.app/api/sessions with this computer's own key (the ONE store; sessions.js on 0n3), the left-off pages, and what only
+// this computer knows: its terminal (which AI, which folder, the last thing typed), its helper and its kept conversations.
+// Which of 0n3's rows are THIS computer: the ones keyed on this computer's key — its id comes from GET /api/me, once.
+let myTokenId = null;
+async function sessionsList() {
+  const { loadConfig } = await deskAgent(); const cfg = loadConfig();
+  const bg = backgroundHelper();
+  const lastTurn = lastAsk || (() => { const t = [...termLog.list].reverse().find((o) => o.t === 'turn' || o.t === 'shell'); return t ? { s: String(t.s || ''), at: null } : null; })();
+  const local = {
+    machine: cfg?.machine || os.hostname().replace(/\.local$/, ''), engine: term.engine, busy: !term.idle, folder: term.cwd || null,
+    lastRequest: lastTurn ? lastTurn.s.slice(0, 400) : null, lastAt: lastTurn?.at ? new Date(lastTurn.at).toISOString() : null,
+    helper: { state: agentState, background: bg ? { version: bg.version || null } : null }, version: app.getVersion(),
+    conversations: (() => { try { return history.list().slice(0, 40).map((c) => ({ id: c.id, title: c.title, at: c.at, cwd: c.cwd, engine: c.engine })); } catch { return []; } })(),
+  };
+  if (!cfg?.token) return { ok: false, why: 'signin', local };
+  try {
+    if (!myTokenId) { const me = await on3Get('/api/me').catch(() => null); const id = me?.body?.account?.permissions?.tokenId; if (typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id)) myTokenId = id; }
+    const [s, p] = await Promise.all([on3Get('/api/sessions'), on3Get('/api/leftoff').catch(() => ({ status: 0, body: null }))]);
+    const pages = p.status === 200 && Array.isArray(p.body?.pages) ? p.body.pages.map((x) => ({ name: x.name, updated_at: x.updated_at, updated_by: x.updated_by, chars: x.chars })) : null;
+    if (s.status === 200 && s.body?.ok) return { ok: true, at: new Date().toISOString(), me: { tokenId: myTokenId }, server: s.body, pages, local };
+    if (s.status === 401) return { ok: false, why: 'signin', status: 401, error: s.body?.error || null, local };
+    if (s.status === 403) return { ok: false, why: 'denied', status: 403, error: s.body?.error || null, pages, local };
+    return { ok: false, why: 'server', status: s.status, error: s.body?.error || null, pages, local };
+  } catch (e) { return { ok: false, why: 'offline', error: e.message, local }; }
+}
+async function leftOffPage(name) {
+  const n = String(name || '').trim().slice(0, 120); if (!n) return { ok: false, error: 'No page name.' };
+  try {
+    const r = await on3Get(`/api/leftoff/${encodeURIComponent(n)}`);
+    if (r.status === 200 && r.body?.page) { const pg = r.body.page; return { ok: true, page: { name: pg.name, body: String(pg.body || '').slice(0, 60_000), updated_at: pg.updated_at || null, updated_by: pg.updated_by || null } }; }
+    return { ok: false, status: r.status, error: r.body?.error || (r.status === 0 ? 'Sign this computer in to 0n3 first.' : `0n3 answered ${r.status}.`) };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
+/** The menu bar (macOS) and the full window's menu (Windows, Alt shows it). Edit keeps copy and paste working in the windows. */
+function appMenu() {
+  const mac = process.platform === 'darwin';
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(mac ? [{ role: 'appMenu' }] : [{ role: 'fileMenu' }]),
+    { role: 'editMenu' },
+    { label: 'View', submenu: [
+      // the same keys work everywhere (global shortcuts); here they are shown, not registered twice
+      { label: 'Open the full window', accelerator: 'CommandOrControl+Shift+0', registerAccelerator: false, click: () => openFull() },
+      { label: 'Open the small window', accelerator: 'CommandOrControl+Shift+Space', registerAccelerator: false, click: () => { closeFull(); togglePanel(true); } },
+      { type: 'separator' },
+      { role: 'togglefullscreen' },
+      { type: 'separator' },
+      { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+    ] },
+    { role: 'windowMenu' },
+  ]));
+}
 function refreshTray() {
   if (!tray) return;
   const label = agentState === 'running' ? 'Your AI is running on this computer' : agentState === 'background' ? 'Your computer is connected (background helper)' : agentState === 'not signed in' ? 'Open the chat to sign this computer in' : agentState === 'restarting' ? 'Your AI stopped — restarting' : 'Your AI is stopped';
@@ -479,12 +757,14 @@ function refreshTray() {
     { type: 'separator' },
     ...(upd.available ? [{ label: `Update to ${upd.version} now`, click: () => { if (!panel) makePanel(); else if (!isAppUrl(panel.webContents.getURL())) panel.loadFile(APP); togglePanel(true); setTimeout(() => installUpdate(), 600); } }, { type: 'separator' }] : []),
     { label: 'Open the terminal', accelerator: 'CommandOrControl+Shift+Space', click: () => { if (!panel) makePanel(); else if (!isAppUrl(panel.webContents.getURL())) panel.loadFile(APP); togglePanel(true); } },
+    { label: 'Open the full window', accelerator: 'CommandOrControl+Shift+0', click: () => openFull() },
     { label: 'Jobs & phone (0n3 chat)', click: () => { if (!panel) makePanel(); panel.loadURL(`${ON3}/chat`); togglePanel(true); } },
     { label: 'Open 0n3.app', click: () => shell.openExternal(ON3) },
     { label: 'Open 0nCanvas', click: () => shell.openExternal(`${ON3}/canvas`) },
     { label: 'Alerts', click: () => shell.openExternal(`${ON3}/alerts`) },
     { type: 'separator' },
-    { label: 'Start when I log in', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (m) => app.setLoginItemSettings({ openAtLogin: m.checked, openAsHidden: true }) },
+    // the same answer as Settings → Keep 0n3 handy (keep.mjs); "on" only when it really is (macOS may still wait for an OK)
+    { label: 'Open 0n3 when I log in', type: 'checkbox', checked: keep.loginShownOn(keep.loginWords(loginSettings(), process.platform)), click: (m) => keepSet('login', m.checked ? 'yes' : 'no') },
     { label: agentState === 'stopped' ? 'Start your AI' : 'Pause your AI', enabled: agentState !== 'not signed in', click: () => (agentState === 'stopped' ? startAgent() : stopAgent()) },
     { label: 'Sign this computer out', enabled: agentState !== 'not signed in', click: () => signOut() },
     { label: `Log file: ${LOG}`, enabled: false },
@@ -505,11 +785,14 @@ function deepLink(url) {
   togglePanel(true);
 }
 // (the start-screen proof run registers nothing: it must not take the 0n3:// links away from the installed app)
-if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT && !process.env.ON3_DOOR_SHOT) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
+if (!process.env.ON3_SPLASH_SHOT && !process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT && !process.env.ON3_DOOR_SHOT && !PROOF) { if (process.defaultApp) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [join(HERE, 'main.js')]); else app.setAsDefaultProtocolClient(SCHEME); }
 app.on('open-url', (e, url) => { e.preventDefault(); if (app.isReady()) deepLink(url); else app.whenReady().then(() => deepLink(url)); });
 if (!process.env.ON3_SPLASH_SHOT && !app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', (e, argv) => { const link = (argv || []).find((a) => String(a).startsWith(`${SCHEME}://`)); if (link) deepLink(link); else togglePanel(true); });
 app.on('window-all-closed', () => { /* stay in the tray */ });
+// Clicking 0n3 in the Dock (shown when the person said yes to the Dock question) opens the full window. Not at start-up.
+let started = false;
+app.on('activate', () => { if (started && process.platform === 'darwin' && app.dock?.isVisible()) openFull(); });
 app.on('will-quit', () => { keepConvo(); globalShortcut.unregisterAll(); stopAgent(); term.kill(); for (const x of Object.values(term.alt)) x.kill(); });
 
 ipcMain.handle('desk:status', (e) => (fromOurPage(e) ? status() : null));
@@ -519,7 +802,8 @@ ipcMain.handle('desk:detect', (e) => (fromOurPage(e) ? detect() : null));
 ipcMain.handle('desk:connect', async (e, key, o) => { if (!fromOurPage(e)) return null; try { return await connect(String(key || ''), o || {}); } catch (err) { log(`connect ${key} failed: ${err.message}`); return { ok: false, error: err.message }; } });
 ipcMain.handle('bubble:toggle', (e) => { if (fromOurPage(e)) togglePanel(); });
 ipcMain.handle('panel:hide', (e) => { if (fromOurPage(e)) togglePanel(false); });
-ipcMain.handle('panel:mini', (e, what) => (fromOurPage(e) ? (what === 'toggle' ? setMini(!miniFrom) : !!miniFrom) : false));
+// the small bar is the corner panel's alone: any other page (the full window too) is told "not small" and changes nothing
+ipcMain.handle('panel:mini', (e, what) => (fromOurPage(e) && e.sender === panel?.webContents ? (what === 'toggle' ? setMini(!miniFrom) : !!miniFrom) : false));
 // the terminal's own calls: only from app.html in the panel
 // THE LOOK (0.9.0): which color theme and which corner icon. looks.js owns the lists; here only the choice is kept
 // (~/.0n/desk/look.json) and handed to the two windows. Only the app's own Settings may change it.
@@ -533,6 +817,7 @@ ipcMain.handle('look:set', (e, o) => {
   look = cleanLook(o);
   try { mkdirSync(dirname(LOOK_FILE), { recursive: true }); writeFileSync(LOOK_FILE, JSON.stringify(look)); } catch (err) { log(`look not saved: ${err.message}`); return null; }
   try { if (bubble && !bubble.isDestroyed()) bubble.webContents.send('look', look); } catch { /* closing */ }
+  toApp('look', look); // the other app window (small or full) changes with it
   return look;
 });
 ipcMain.handle('update:state', (e) => (fromApp(e) ? updView() : null));
@@ -561,7 +846,14 @@ ipcMain.handle('term:open', (e, id) => {
   return { ok: true, resumable: !!(o.engine === 'claude' && o.sid), engine: o.engine };
 });
 ipcMain.handle('term:forget', (e, id) => (fromApp(e) ? history.remove(String(id || '')) : false));
-ipcMain.handle('term:pick', async (e) => { if (!fromApp(e)) return null; const { dialog } = await import('electron'); const r = await dialog.showOpenDialog(panel, { properties: ['openDirectory', 'createDirectory'], defaultPath: term.cwd || WORKSPACE, title: 'The folder your terminal works in' }); return r.canceled || !r.filePaths[0] ? term.info() : term.setCwd(r.filePaths[0]); });
+// The picker hangs off the window that asked (the panel or the full window). Never a hidden window: macOS would attach the
+// sheet to it anyway, out of sight, and the promise would never settle.
+ipcMain.handle('term:pick', async (e) => {
+  if (!fromApp(e)) return null;
+  const parent = BrowserWindow.fromWebContents(e.sender); const opts = { properties: ['openDirectory', 'createDirectory'], defaultPath: term.cwd || WORKSPACE, title: 'The folder your terminal works in' };
+  const r = parent && !parent.isDestroyed() && parent.isVisible() ? await dialog.showOpenDialog(parent, opts) : await dialog.showOpenDialog(opts);
+  return r.canceled || !r.filePaths[0] ? term.info() : term.setCwd(r.filePaths[0]);
+});
 // Dropped onto the terminal: say what each path is (folder, image or file) so the page can show it and the AI is told the kind.
 const IMG = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.svg', '.avif']);
 function describeDrop(paths) {
@@ -576,9 +868,26 @@ function describeDrop(paths) {
 ipcMain.handle('term:attach', (e, paths) => (fromApp(e) ? describeDrop(paths) : []));
 ipcMain.handle('term:jobs', (e) => { if (fromApp(e) && panel) panel.loadURL(`${ON3}/chat`); });
 ipcMain.handle('panel:terminal', (e) => { if (fromOurPage(e) && panel) panel.loadFile(APP); });
+// KEEP 0n3 HANDY (keep.mjs): Settings reads every answer and changes one; only the app's own page.
+ipcMain.handle('keep:state', (e) => (fromApp(e) && !movingAway ? keepView() : null));
+ipcMain.handle('keep:set', (e, id, value) => (fromApp(e) ? keepSet(String(id || ''), String(value || '')) : null));
+// SESSIONS + PROJECTS (D2): read with this computer's own key, in main; the page gets the answer, never the key.
+ipcMain.handle('sessions:list', (e) => (fromApp(e) ? sessionsList() : null));
+ipcMain.handle('sessions:page', (e, name) => (fromApp(e) ? leftOffPage(name) : null));
+// THE FULL WINDOW (D3): open it, back to the small window, full screen; and where its 0n3.app page goes (that window only).
+ipcMain.handle('full:open', (e, what) => {
+  if (!fromApp(e)) return null;
+  if (what === 'full') return openFull();
+  if (what === 'small') { closeFull(); togglePanel(true); return fullState(); }
+  if (what === 'screen' && fullWin && !fullWin.isDestroyed()) { fullWin.setFullScreen(!fullWin.isFullScreen()); return { ...fullState(), screen: fullWin.isFullScreen() }; }
+  return fullState();
+});
+ipcMain.handle('full:web', (e, o) => (fromApp(e) && e.sender === fullWin?.webContents ? fullWeb(o) : false));
 
 app.whenReady().then(async () => {
-  if (process.platform === 'darwin') app.dock?.hide();
+  // Windows: the installer's id first, before anything reads or writes the login item (its run-key name) or a window groups
+  if (process.platform === 'win32') try { app.setAppUserModelId(keep.APP_ID); } catch { /* */ }
+  dockPolicy(); // macOS: hidden unless the person chose the Dock (keep.mjs); the corner button and the menu bar are home
   const version = app.getVersion(); const fresh = lastRunVersion() !== version; const t0 = Date.now();
   const title = fresh ? `Installing 0n3 ${version}` : 'Starting 0n3';
   // ON3_SPLASH_SHOT=<dir>: prove the start screen and nothing else — no tray, no bubble, no agent. Captures each step, quits.
@@ -615,17 +924,25 @@ app.whenReady().then(async () => {
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.exit(0); return;
   }
-  // back from a restart of its own (an update, a live edit): no start screen, no waiting, straight back to the conversation
+  // back from a restart of its own (an update, a live edit, a move): no start screen, no waiting, straight back to the
+  // conversation. Read BEFORE the move question, so a move carries it on (saveResume writes what is on the screen).
+  // Opened at login (keep.mjs openedAtLogin): no start screen either; 0n3 just appears in its corner.
   const back = (process.env.ON3_LOOK_SHOT || process.env.ON3_TERM_SHOT) && !process.env.ON3_RESUME_FILE ? null : takeResume();
-  if (!back) await makeSplash();
+  // KEEP 0n3 ON THIS MAC (keep.mjs): the one question asked before anything starts — moving to Applications restarts the app
+  const OTHER_SHOT = !!(process.env.ON3_LOOK_SHOT || process.env.ON3_TERM_SHOT || process.env.ON3_HIST_SHOT || process.env.ON3_MINI_SHOT || process.env.ON3_LIVE_SHOT || process.env.ON3_SMOKE);
+  if (!OTHER_SHOT && process.platform === 'darwin' && (await keepQuestions({ only: ['move'] }).catch((e) => log(`keep: ${e.message}`))) === 'moving') return; // the moved copy starts once this one has quit
+  if (!OTHER_SHOT) moveOldLoginEntry(); // Windows: a login entry left by 0.11 or earlier becomes ours
+  const quiet = !!back || PROOF || keep.openedAtLogin(loginSettings(), { platform: process.platform, argv: process.argv });
+  if (!quiet) await makeSplash();
   const step = (pct, text) => splashSay({ title, version: `v${version}`, pct, text });
   step(10, fresh ? 'Setting up the 0n3 command…' : 'Getting things ready…');
   tray = new Tray(nativeImage.createFromPath(join(HERE, 'assets', 'tray.png')));
   tray.on('click', () => togglePanel());
   refreshTray();
-  if (!process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT) { try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
+  if (!process.env.ON3_MINI_SHOT && !process.env.ON3_HIST_SHOT && !PROOF) { try { writeShim(); } catch (e) { log(`shim: ${e.message}`); }
   startLoopback(); }
-  globalShortcut.register('CommandOrControl+Shift+Space', () => togglePanel());
+  if (!PROOF) { globalShortcut.register('CommandOrControl+Shift+Space', () => togglePanel()); globalShortcut.register('CommandOrControl+Shift+0', () => toggleFull()); }
+  appMenu();
   step(35, 'Looking for the AI programs on this computer…');
   try { await Promise.race([detect(), pause(6000)]); } catch (e) { log(`detect: ${e.message}`); }
   step(60, 'Starting your desk…');
@@ -635,13 +952,16 @@ app.whenReady().then(async () => {
   step(82, 'Checking for a newer version…');
   if (back) checkForUpdate().catch(() => {}); else await Promise.race([checkForUpdate(), pause(5000)]);
   setInterval(() => checkForUpdate().catch(() => {}), 6 * 60 * 60 * 1000); // and again every six hours while the app stays open
-  if (!back) await pause(Math.max(0, 1800 - (Date.now() - t0))); // long enough to be read, never longer than the work plus this
+  if (!quiet) await pause(Math.max(0, 1800 - (Date.now() - t0))); // long enough to be read, never longer than the work plus this
   splashSay({ title, version: `v${version}`, pct: 100, text: upd.available ? `Ready. Version ${upd.version} is available.` : 'Ready', done: true });
-  if (!back) await pause(650);
+  if (!quiet) await pause(650);
   try { mkdirSync(dirname(VERSION_FILE), { recursive: true }); writeFileSync(VERSION_FILE, version); } catch (e) { log(`version file: ${e.message}`); }
   if (splash && !splash.isDestroyed()) splash.close();
   makeBubble();
   startLive();
+  started = true;
+  // the rest of the keep questions, one at a time, once the corner button is up (and only when nothing is running)
+  if (!OTHER_SHOT && !process.env.ON3_FULL_SHOT) setTimeout(() => keepQuestions({ skip: ['move'] }).catch((e) => log(`keep: ${e.message}`)), PROOF ? 300 : 6000);
   if (back && back.panel !== false) setTimeout(() => togglePanel(true), 250);
   // first run: open the chat so the person signs in and this computer becomes their desk
   if (agentState === 'not signed in') setTimeout(() => togglePanel(true), 800);
@@ -763,6 +1083,104 @@ app.whenReady().then(async () => {
     } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
     app.quit();
   }, 1500);
+  // ON3_KEEP_SHOT=<dir>: prove "keep 0n3 handy" without changing this computer. Run with HOME=<tmp>, ON3_NO_AGENT=1,
+  // --user-data-dir=<tmp>, ON3_KEEP_FILE=<tmp file>, ON3_KEEP_FACTS='{"packaged":true,"inApplications":false,"loginOn":false}'
+  // and ON3_KEEP_ANSWERS='move=no,login=yes,dock=yes'. The questions are answered from that list and nothing is moved or
+  // registered (keepDid lists what would have been). The Dock is real: it is this process's own icon. Writes keep.json + PNGs.
+  if (process.env.ON3_KEEP_SHOT) setTimeout(async () => {
+    const dir = process.env.ON3_KEEP_SHOT; mkdirSync(dir, { recursive: true });
+    const out = { version: app.getVersion(), platform: process.platform, dock: {} };
+    const dockNow = () => (app.dock ? app.dock.isVisible() : null);
+    try {
+      for (let i = 0; i < 40 && keepBusy; i++) await pause(100);
+      out.fileAfterFirstRun = JSON.parse(readFileSync(KEEP_FILE, 'utf8'));
+      out.dock.afterQuestions = dockNow();
+      togglePanel(true); await pause(2200);
+      out.dock.afterBubbleAndPanel = dockNow(); // A10: setVisibleOnAllWorkspaces must not take the Dock icon away
+      const js = (c) => panel.webContents.executeJavaScript(c);
+      await js("document.querySelector('[data-p=set]').click(); 1"); await pause(900);
+      writeFileSync(join(dir, '1-settings-dock-yes.png'), (await panel.webContents.capturePage()).toPNG());
+      out.settingsText = await js("document.getElementById('keep').innerText");
+      out.afterNo = await keepSet('dock', 'no'); await pause(500); out.dock.afterSettingsNo = dockNow();
+      openFull(); await pause(1800); out.dock.whileFullOpen = dockNow();
+      closeFull(); await pause(900); out.dock.afterFullClosed = dockNow();
+      openFull(); await pause(300); closeFull(); await pause(200); out.dock.quickCloseAt200ms = dockNow(); await pause(1500); out.dock.quickCloseAfterRetry = dockNow(); // macOS ignores a hide within 1 s of a show; dockPolicy looks again
+      await keepSet('dock', 'yes'); await pause(500); out.dock.afterSettingsYes = dockNow();
+      openFull(); await pause(1500); closeFull(); await pause(900); out.dock.yesAfterFullClosed = dockNow();
+      await js("document.querySelector('[data-p=set]').click(); 1"); await pause(700);
+      writeFileSync(join(dir, '2-settings-after.png'), (await panel.webContents.capturePage()).toPNG());
+      await keepSet('again'); for (let i = 0; i < 60 && (keepBusy || !keepAsked.some((x, j) => j > 2 && x.id)); i++) await pause(100); await pause(300);
+      out.asked = keepAsked; out.wouldHaveDone = keepDid; out.fileAtEnd = JSON.parse(readFileSync(KEEP_FILE, 'utf8'));
+      out.view = keepView();
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    writeFileSync(join(dir, 'keep.json'), JSON.stringify(out, null, 2));
+    app.quit();
+  }, 2500);
+  // ON3_FULL_SHOT=<dir>: prove the full window, Sessions and Projects. Run with HOME=<tmp> (a .0n/desk.json there makes Sessions
+  // live with that key; none shows the signed-out card), ON3_NO_AGENT=1, --user-data-dir=<tmp>. Captures every rail page, full
+  // screen, the 0n3.app view (and what it can reach), the small window's Sessions tab, and any button whose label overflows.
+  if (process.env.ON3_FULL_SHOT) setTimeout(async () => {
+    const dir = process.env.ON3_FULL_SHOT; mkdirSync(dir, { recursive: true });
+    const out = { version: app.getVersion(), platform: process.platform, pages: {} };
+    // a button whose label spills out, runs off the window, or has a single word broken across lines
+    const overflow = (wc) => wc.executeJavaScript(`[...document.querySelectorAll('button')].filter((b) => {
+      if (!b.offsetParent) return false;
+      if (b.scrollWidth > b.clientWidth + 1 || b.getBoundingClientRect().right > document.documentElement.clientWidth + 1) return true;
+      const w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT); let n; // a single word split across two lines
+      while ((n = w.nextNode())) { const t = n.textContent.trim(); if (t.length < 2 || /\\s/.test(t)) continue; const r = document.createRange(); r.selectNodeContents(n); if (new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size > 1) return true; }
+      return false;
+    }).map((b) => (b.id || b.className || '') + ': ' + b.textContent.trim().slice(0, 40))`);
+    try {
+      out.dockBefore = app.dock ? app.dock.isVisible() : null;
+      // the corner panel shrunk to its small bar first (its own – button), then the full window: the bar must not follow it
+      const pj = (c) => panel.webContents.executeJavaScript(c);
+      togglePanel(true); await pause(2500); await pj("document.getElementById('mini').click(); 1"); await pause(900);
+      out.miniBeforeFull = { main: !!miniFrom, page: await pj("document.body.classList.contains('mini')"), panelHeight: panel.getBounds().height };
+      openFull(); await pause(2500);
+      out.dockWhileOpen = app.dock ? app.dock.isVisible() : null;
+      const fj = (c) => fullWin.webContents.executeJavaScript(c);
+      out.fullWithPanelMini = { bodyMini: await fj("document.body.classList.contains('mini')"), railShown: await fj("(() => { const r = document.querySelector('.rail'); return !!r && r.offsetParent !== null && r.getBoundingClientRect().width > 0; })()"), panesShown: await fj("[...document.querySelectorAll('.pane.on')].filter((p) => p.offsetParent !== null).length") };
+      await fj("document.getElementById('mini').click(); 1"); await pause(500); // the hidden – in the full window changes nothing
+      out.fullMiniClick = { bodyMini: await fj("document.body.classList.contains('mini')"), panelStillSmall: !!miniFrom };
+      writeFileSync(join(dir, 'full-with-panel-mini.png'), (await fullWin.webContents.capturePage()).toPNG());
+      out.menu = Menu.getApplicationMenu()?.items.map((m) => ({ label: m.label, items: (m.submenu?.items || []).filter((x) => x.label).map((x) => x.label) }));
+      const js = (c) => fullWin.webContents.executeJavaScript(c);
+      for (const r of ['term', 'sess', 'proj', 'hist', 'cmds', 'set']) {
+        await js(`document.querySelector('.rail [data-r=${r}]').click(); 1`); await pause(r === 'sess' || r === 'proj' ? 4500 : 900);
+        writeFileSync(join(dir, `full-${r}.png`), (await fullWin.webContents.capturePage()).toPNG());
+        out.pages[r] = { title: await js("document.getElementById('ptitle').textContent"), text: (await js(`(document.querySelector('.pane.on') || document.body).innerText`)).slice(0, 2500), overflow: await overflow(fullWin.webContents) };
+      }
+      for (const r of ['jobs', 'leftoff']) {
+        await js(`document.querySelector('.rail [data-r=${r}]').click(); 1`); await pause(5000);
+        const v = fullView; const b = v ? v.getBounds() : null;
+        out.pages[r] = { view: b, url: v ? v.webContents.getURL() : null, visible: fullViewOn,
+          reach: v ? await v.webContents.executeJavaScript("({ on3window: JSON.stringify(window.on3window || null), on3desktop: typeof window.on3desktop, on3term: typeof window.on3term, on3sessions: typeof window.on3sessions, require: typeof window.require, process: typeof window.process })") : null };
+        if (v) { try { writeFileSync(join(dir, `full-${r}-view.png`), (await v.webContents.capturePage()).toPNG()); } catch (e) { out.pages[r].capture = e.message; } }
+        try { const id = fullWin.getMediaSourceId().split(':')[1]; execFileSync('screencapture', ['-x', '-o', `-l${id}`, join(dir, `full-${r}-window.png`)], { timeout: 15_000 }); } catch (e) { out.pages[r].windowCapture = e.message; }
+      }
+      await js("document.querySelector('.rail [data-r=sess]').click(); 1"); await pause(600);
+      out.viewHiddenAgain = fullView ? !fullViewOn : null;
+      const entered = new Promise((r) => fullWin.once('enter-full-screen', r));
+      await js("document.getElementById('rfs').click(); 1"); await Promise.race([entered, pause(4000)]); await pause(1200);
+      out.fullScreen = { on: fullWin.isFullScreen(), button: await js("document.getElementById('rfs').textContent") };
+      writeFileSync(join(dir, 'full-screen.png'), (await fullWin.webContents.capturePage()).toPNG());
+      const left = new Promise((r) => fullWin.once('leave-full-screen', r)); fullWin.setFullScreen(false); await Promise.race([left, pause(4000)]); await pause(800);
+      await js("document.getElementById('rsmall').click(); 1"); await pause(2500);
+      out.afterSmall = { full: !!fullWin, panel: !!(panel && panel.isVisible()), dock: app.dock ? app.dock.isVisible() : null, panelStillSmall: !!miniFrom };
+      if (miniFrom) { await pj("document.getElementById('mini').click(); 1"); await pause(900); } // back to the panel's full size, by its own button
+      out.panelBackFromSmall = { main: !!miniFrom, page: await pj("document.body.classList.contains('mini')"), panelHeight: panel.getBounds().height };
+      await pj("document.querySelector('.tab[data-p=sess]').click(); 1"); await pause(4000);
+      writeFileSync(join(dir, 'panel-sessions.png'), (await panel.webContents.capturePage()).toPNG());
+      out.panelSessions = { text: (await pj("document.getElementById('sess').innerText")).slice(0, 2500), overflow: await overflow(panel.webContents) };
+      panel.setSize(340, 600); await pause(700);
+      await pj("document.querySelector('.tab[data-p=term]').click(); 1"); await pause(500);
+      writeFileSync(join(dir, 'panel-narrow.png'), (await panel.webContents.capturePage()).toPNG());
+      out.panelNarrowOverflow = await overflow(panel.webContents);
+      out.sessionsRaw = await sessionsList().then((d) => ({ ok: d.ok, why: d.why || null, status: d.status || null, tokenIdKnown: !!d.me?.tokenId, sessions: d.server?.sessions?.length ?? null, kinds: d.server?.sessions?.map((x) => x.kind) || null, projects: d.server?.projects?.length ?? null, pages: d.pages?.length ?? null, local: { machine: !!d.local?.machine, engine: d.local?.engine } }));
+    } catch (e) { writeFileSync(join(dir, 'error.txt'), String(e.stack || e)); }
+    writeFileSync(join(dir, 'full.json'), JSON.stringify(out, null, 2));
+    app.quit();
+  }, 2000);
   // ON3_SMOKE=<dir>: prove the shell from a script — capture the bubble and the panel, dump window state, quit.
   if (process.env.ON3_SMOKE) setTimeout(async () => {
     const dir = process.env.ON3_SMOKE; mkdirSync(dir, { recursive: true });

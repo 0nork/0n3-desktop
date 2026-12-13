@@ -55,3 +55,21 @@ contextBridge.exposeInMainWorld('on3term', {
   mini: (what) => ipcRenderer.invoke('panel:mini', what === 'toggle' ? 'toggle' : 'get'),
   onEvent: (cb) => { const h = (_e, o) => cb(o); ipcRenderer.on('term:event', h); return () => ipcRenderer.removeListener('term:event', h); },
 });
+
+// 0.12.0 (app.html only; main checks the sender page on every call)
+// KEEP 0n3 HANDY: Settings shows each answer (Applications, open at login, Dock / desktop shortcut, taskbar) and changes it.
+contextBridge.exposeInMainWorld('on3keep', {
+  state: () => ipcRenderer.invoke('keep:state'),
+  set: (id, value) => ipcRenderer.invoke('keep:set', String(id || ''), String(value || '')),
+});
+// SESSIONS + PROJECTS: read by main with this computer's own key; the page only ever sees the answer.
+contextBridge.exposeInMainWorld('on3sessions', {
+  list: () => ipcRenderer.invoke('sessions:list'),
+  page: (name) => ipcRenderer.invoke('sessions:page', String(name || '')),
+});
+// THE FULL WINDOW: open it / back to the small window / full screen, and where its 0n3.app page sits.
+contextBridge.exposeInMainWorld('on3full', {
+  open: (what) => ipcRenderer.invoke('full:open', ['full', 'small', 'screen', 'state'].includes(what) ? what : 'state'),
+  web: (o) => ipcRenderer.invoke('full:web', o && typeof o === 'object' ? { page: o.page ? String(o.page) : null, rect: o.rect ? { x: Number(o.rect.x) || 0, y: Number(o.rect.y) || 0, width: Number(o.rect.width) || 0, height: Number(o.rect.height) || 0 } : null } : null),
+  onState: (cb) => { const h = (_e, o) => cb(o); ipcRenderer.on('full:state', h); return () => ipcRenderer.removeListener('full:state', h); },
+});

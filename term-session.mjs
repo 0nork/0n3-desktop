@@ -37,7 +37,7 @@ function desk() { try { return JSON.parse(readFileSync(join(HOME, '.0n', 'desk.j
 function mcpFile() {
   const c = desk(); if (!c.token) return null;
   mkdirSync(join(HOME, '.0n', 'desk'), { recursive: true });
-  writeFileSync(MCP_FILE, JSON.stringify({ mcpServers: { '0n3': { type: 'http', url: `${(c.url || 'https://0n3.app').replace(/\/$/, '')}/mcp`, headers: { Authorization: `Bearer ${c.token}` } } } }), { mode: 0o600 });
+  writeFileSync(MCP_FILE, JSON.stringify({ mcpServers: { '0n3': { type: 'http', url: `${(c.url || 'https://0n3.app').replace(/\/$/, '')}/mcp`, headers: { Authorization: `Bearer ${c.token}`, 'X-0n3-Client': 'claude-code' } } } }), { mode: 0o600 }); // X-0n3-Client: 0n3 files the terminal's Claude under Claude Code (Sessions)
   return MCP_FILE;
 }
 const HIDDEN = new Set(['ToolSearch', 'TodoWrite']);

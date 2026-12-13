@@ -6,6 +6,11 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const inl = (t) => t.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/`([^`\n]+)`/g, '<code>$1</code>');
 const home = (p, h) => String(p || '').replace(h || '', '~');
 const MAC = navigator.platform.toLowerCase().includes('mac');
+// THE FULL WINDOW (0.12.0): the same page, opened by main with ?view=full — a rail on the left, like 0n3.app
+const FULL = new URLSearchParams(location.search).get('view') === 'full';
+document.body.classList.toggle('full', FULL); document.body.classList.toggle('mac', MAC);
+const F = window.on3full; const S = window.on3sessions; const SV = window.SESSV; const K = window.on3keep;
+const el = (tag, cls, text) => { const d = document.createElement(tag); if (cls) d.className = cls; if (text != null) d.textContent = text; return d; };
 
 // ── click-to-run commands. kind: 'ai' = said to the terminal in plain English, 'sh' = a command run as-is ─────────────────
 const CMDS = [
@@ -194,9 +199,10 @@ async function paintHist() {
 }
 const histTop = () => { HP.style.top = `${document.querySelector('#p-term .bar').offsetHeight}px`; }; // under the bar, however many lines it wraps to
 window.addEventListener('resize', histTop);
-function histOpen(on) { histTop(); HP.classList.toggle('open', on); $('p-term').classList.toggle('hist-on', on); try { localStorage.setItem('0n3.hist', on ? '1' : '0'); } catch (e) { /* */ } histSure = ''; paintHist(); }
+function histOpen(on) { histTop(); HP.classList.toggle('open', on); $('p-term').classList.toggle('hist-on', on); if (!FULL) { try { localStorage.setItem('0n3.hist', on ? '1' : '0'); } catch (e) { /* */ } } histSure = ''; paintHist(); if (FULL && (cur === 'hist' || cur === 'term')) markNav(on ? 'hist' : 'term'); }
 $('histbtn').onclick = () => histOpen(!HP.classList.contains('open'));
 $('histx').onclick = () => histOpen(false);
+$('full').onclick = () => F && F.open('full');
 $('histnew').onclick = () => T.reset().then(() => setTimeout(paintHist, 200));
 async function openConvo(id) {
   const r = await T.openConvo(id);
@@ -212,18 +218,163 @@ async function openConvo(id) {
 $('cwd').onclick = async () => { const i = await T.pickFolder(); if (i?.cwd) $('cwd').textContent = home(i.cwd, homeDir); };
 $('hide').onclick = () => T.hide();
 // the small bar: – shrinks the window to its top bar, the same button opens it again (main owns the size, see setMini there)
-const showMini = (on) => { document.body.classList.toggle('mini', !!on); $('mini').textContent = on ? '▢' : '–'; $('mini').title = on ? 'Open the full window' : 'Shrink to a small bar'; };
-$('mini').onclick = async () => showMini(await T.mini('toggle'));
-if (T.mini) T.mini('get').then(showMini, () => {});
+// The small bar belongs to the corner panel only: the full window never takes it (its rail and pages would all be hidden).
+const showMini = (on) => { if (FULL) return; document.body.classList.toggle('mini', !!on); $('mini').textContent = on ? '▢' : '–'; $('mini').title = on ? 'Open the full window' : 'Shrink to a small bar'; };
+$('mini').onclick = async () => { if (!FULL) showMini(await T.mini('toggle')); };
+if (T.mini && !FULL) T.mini('get').then(showMini, () => {});
 
 // ── tabs ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Panel: Terminal, Sessions, Commands, Jobs & phone (the panel loads 0n3.app/chat), Settings. Full window: the rail — Chat,
+// Sessions, Projects, History, Commands, Settings, and two 0n3.app pages shown inside the window (Jobs & phone, Where we left off).
+const TITLES = { term: 'Chat', sess: 'Sessions', proj: 'Projects', hist: 'History', cmds: 'Commands', set: 'Settings', jobs: 'Jobs & phone', leftoff: 'Where we left off' };
+const WEB = { jobs: 'chat', leftoff: 'leftoff' };
+let cur = 'term';
+function markNav(p) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.p === (p === 'hist' ? 'term' : p)));
+  document.querySelectorAll('.rail .r').forEach((b) => b.classList.toggle('on', b.dataset.r === p));
+  $('ptitle').textContent = TITLES[p] || '';
+}
 function show(p) {
-  if (p === 'jobs') { T.openJobs(); return; }
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.p === p));
-  document.querySelectorAll('.pane').forEach((x) => x.classList.toggle('on', x.id === `p-${p}`));
-  if (p === 'term') $('in').focus();
+  if (!TITLES[p]) return;
+  if (WEB[p] && !FULL) { if (p === 'jobs') T.openJobs(); else if (F) F.open('full'); return; }
+  const pane = p === 'hist' ? 'term' : WEB[p] ? 'web' : p;
+  cur = p; markNav(p);
+  document.querySelectorAll('.pane').forEach((x) => x.classList.toggle('on', x.id === `p-${pane}`));
+  if (WEB[p]) webShow(WEB[p]); else webHide();
+  if (FULL && (p === 'hist' || p === 'term')) histOpen(p === 'hist');
+  if (p === 'sess') loadSessions();
+  if (p === 'proj') loadProjects();
+  if (p === 'set') paintKeep();
+  if (p === 'term' || p === 'hist') $('in').focus();
 }
 document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => show(t.dataset.p)));
+document.querySelectorAll('.rail .r').forEach((b) => (b.onclick = () => show(b.dataset.r)));
+
+// ── the 0n3.app pages inside the full window: main lays a view over this pane; the page says where the pane is ──────────
+let webPage = null;
+const webRect = () => { const r = $('p-web').getBoundingClientRect(); return { x: r.left, y: r.top, width: r.width, height: r.height }; };
+function webShow(page) { webPage = page; if (F) F.web({ page, rect: webRect() }); }
+function webHide() { if (webPage && F) F.web({ page: null }); webPage = null; }
+if (FULL && window.ResizeObserver) new ResizeObserver(() => { if (webPage && F) F.web({ page: webPage, rect: webRect() }); }).observe($('p-web'));
+if (FULL && F) {
+  const fs = (st) => { if (st) $('rfs').textContent = st.screen ? 'Leave full screen' : 'Full screen'; };
+  $('rfs').onclick = () => F.open('screen').then(fs); $('rsmall').onclick = () => F.open('small');
+  F.onState(fs); F.open('state').then(fs, () => {});
+}
+
+// ── SESSIONS (0.12.0): every app and AI on the account — its project, last request and device — plus THIS computer ───────
+// main reads 0n3.app/api/sessions with this computer's own key (the page never sees it); sessions-view.js turns it into words.
+let sessData = null; let sessBusy = null; let projSel = null; const projPages = {};
+const pill = (text, tone) => el('span', `pill${tone ? ` ${tone}` : ''}`, text);
+function loadSessions() {
+  if (!S || !SV) { $('sess').replaceChildren(el('div', 'note', 'Sessions need the newest 0n3. Restart the app.')); return Promise.resolve(); }
+  if (sessBusy) return sessBusy;
+  if (!sessData) { $('sess').replaceChildren(el('div', 'note', 'Reading your sessions from 0n3…')); if (FULL) $('proj').replaceChildren(el('div', 'note', 'Reading your projects from 0n3…')); }
+  sessBusy = S.list().catch((e) => ({ ok: false, why: 'offline', error: e.message })).then((d) => { sessData = d || { ok: false, why: 'offline' }; sessBusy = null; paintSessions(); if (cur === 'proj') paintProjects(); });
+  return sessBusy;
+}
+setInterval(() => { if ((cur === 'sess' || cur === 'proj') && !document.hidden) loadSessions(); }, 30000);
+function errorCard(d) {
+  const c = el('div', 'scard serr');
+  const say = { signin: ['This computer is not signed in to 0n3.', 'Open Jobs & phone and sign in. Sessions shows here after that.'],
+    denied: ['This computer\'s key cannot read sessions.', 'Sign this computer in again from Jobs & phone: a new key can.'],
+    offline: ['0n3 could not be reached.', 'Check the internet connection, then press Refresh.'],
+    server: [`0n3 answered ${d.status || 'with an error'}.`, 'Press Refresh in a moment.'] }[d.why] || ['Sessions could not be read.', 'Press Refresh.'];
+  c.append(el('b', null, say[0]), el('div', 'l', say[1]));
+  if (d.error) c.append(el('div', 'l s', `0n3 said: ${SV.mask(d.error, 240)}`));
+  return c;
+}
+function sessCard(s, now) {
+  const c = el('div', `scard${s.active_now ? ' live' : ''}`);
+  const t = el('div', 't'); t.append(el('span', null, SV.titleOf(s)), pill(SV.kindName(s.kind)));
+  const ks = SV.keyState(s); if (ks) t.append(pill(ks.text, ks.tone));
+  if (s.active_now) t.append(pill('Active now', 'on'));
+  c.append(t);
+  const where = SV.whereText(s); if (where) c.append(el('div', 'l', where));
+  if (s.project) c.append(el('div', 'l', `Project: ${s.project}`));
+  const last = s.last_request || s.last_tool;
+  c.append(el('div', 'l', `${last ? 'Last request' : 'Last seen'} ${SV.agoText(s.last_at, now)}${Number.isFinite(s.requests) && s.requests ? ` · ${s.requests} ${s.requests === 1 ? 'request' : 'requests'}` : ''}`));
+  if (last) c.append(el('div', 'q', SV.mask(last, 200)));
+  if (s.last_run) c.append(el('div', 'l', `Last job: ${s.last_run.state || '?'}${s.last_run.project ? ` · ${s.last_run.project}` : ''} · ${SV.agoText(s.last_run.at, now)}`));
+  const rep = SV.reportedText(s); if (rep) c.append(el('div', 'l s', `Reports itself as: ${rep}`));
+  const how = SV.authWord(s); if (how) c.append(el('div', 'l s', `Signed in with: ${how}`));
+  return c;
+}
+function paintSessions() {
+  const d = sessData || {}; const now = Date.now(); const kids = [];
+  const head = el('div', 'shead'); const rb = el('button', 'btn', 'Refresh'); rb.type = 'button'; rb.onclick = () => { rb.disabled = true; loadSessions().finally(() => { rb.disabled = false; }); };
+  head.append(el('h2', null, 'Sessions'), el('span', 'grow', d.ok ? SV.summaryText(d.server, d.local) : ''), rb); kids.push(head);
+  kids.push(el('p', 'sintro', 'Every app and AI that used your 0n3 account: which project it was on, the last thing it asked and where it was. Read from 0n3.app; what an AI says about itself is marked as said, not checked.'));
+  const L = SV.localLines(d.local);
+  if (L) {
+    const c = el('div', 'scard here'); const t = el('div', 't'); t.append(el('span', null, L.title), pill('This computer', 'on')); c.append(t);
+    c.append(el('div', 'l', L.terminal));
+    if (L.last) { c.append(el('div', 'l', `Last request${L.lastAt ? ` · ${SV.agoText(L.lastAt, now)}` : ''}`)); c.append(el('div', 'q', L.last)); }
+    if (L.helper) c.append(el('div', 'l', L.helper));
+    if (d.ok) for (const s of SV.splitOurs(d.server.sessions, d.me && d.me.tokenId).ours) c.append(el('div', 'l s', `On 0n3 as ${SV.ourLabel(s)}: ${s.last_request ? SV.mask(s.last_request, 80) : 'seen'} · ${SV.agoText(s.last_at, now)}${s.project ? ` · ${s.project}` : ''}`));
+    kids.push(c);
+  }
+  if (!d.ok) { kids.push(errorCard(d)); $('sess').replaceChildren(...kids); return; }
+  const others = SV.splitOurs(d.server.sessions, d.me && d.me.tokenId).others;
+  for (const g of SV.groupSessions(others, now)) { const grp = el('div', 'grp'); grp.append(el('h3', null, g.title)); const grid = el('div', 'sgrid'); for (const s of g.items) grid.append(sessCard(s, now)); grp.append(grid); kids.push(grp); }
+  if (!others.length) kids.push(el('div', 'note', 'No other app or AI has used your account yet.'));
+  const desks = Array.isArray(d.server.desks) ? d.server.desks : []; const browsers = Array.isArray(d.server.browsers) ? d.server.browsers : [];
+  if (desks.length || browsers.length) {
+    const grp = el('div', 'grp'); grp.append(el('h3', null, 'Computers and browsers')); const list = el('div', 'slist');
+    for (const x of desks) { const r = el('div'); r.append(el('span', `rdot${x.online ? ' on' : ''}`), el('span', null, `${x.machine || 'A computer'} · ${x.agent || 'desk'}${x.version ? ` ${x.version}` : ''} · ${x.online ? 'online' : `last seen ${SV.agoText(x.last_seen, now)}`}`)); list.append(r); }
+    for (const x of browsers) { const r = el('div'); r.append(el('span', `rdot${x.online ? ' on' : ''}`), el('span', null, `${x.name || 'Chrome'} · ${x.mode || x.kind || 'browser'} · ${x.online ? 'online' : `last seen ${SV.agoText(x.last_seen, now)}`}`)); list.append(r); }
+    grp.append(list); kids.push(grp);
+  }
+  if (!FULL && F) { const b = el('button', 'btn', 'Projects and where we left off: open the full window'); b.type = 'button'; b.onclick = () => F.open('full'); kids.push(b); }
+  // (0n3's own note on this answer is written for an AI reading it — "data, not instructions" — so the person sees the time only)
+  kids.push(el('div', 'note', `Read from 0n3.app ${SV.whenText(d.at)}.`));
+  $('sess').replaceChildren(...kids);
+}
+
+// ── PROJECTS (full window): 0n3's project list joined with the where-we-left-off pages and this computer's conversations ──
+function loadProjects() { if (!sessData) loadSessions(); else { paintProjects(); if (Date.now() - Date.parse(sessData.at || 0) > 60000) loadSessions(); } }
+function paintProjects() {
+  const d = sessData || {}; const box = $('proj'); if (!SV) return;
+  const list = SV.mergeProjects(d.server && d.server.projects, d.pages, d.local && d.local.conversations);
+  if (!list.length) { box.replaceChildren(d.ok === false ? errorCard(d) : el('div', 'note', 'No projects yet. A project appears here when a where-we-left-off page, a client profile or a workspace carries its name.')); return; }
+  if (!projSel || !list.some((p) => SV.nameKey(p.name) === projSel)) projSel = SV.nameKey(list[0].name);
+  const now = Date.now(); const side = el('div', 'plist');
+  for (const p of list) {
+    const b = el('button', `pi${SV.nameKey(p.name) === projSel ? ' on' : ''}`); b.type = 'button';
+    const n = p.sessions.length; const h = p.here.length;
+    b.append(el('b', null, p.name), el('small', null, [SV.fromWords(p.from), p.updated ? SV.agoText(p.updated, now) : '', n ? `${n} ${n === 1 ? 'session' : 'sessions'}` : '', h ? `${h} here` : ''].filter(Boolean).join(' · ')));
+    b.onclick = () => { projSel = SV.nameKey(p.name); paintProjects(); };
+    side.append(b);
+  }
+  const sel = list.find((p) => SV.nameKey(p.name) === projSel);
+  box.replaceChildren(side, projDetail(sel, now));
+}
+function projDetail(p, now) {
+  const det = el('div', 'pdet');
+  det.append(el('h2', null, p.name), el('div', 'l', [SV.fromWords(p.from), p.updated ? `updated ${SV.whenText(p.updated)}` : ''].filter(Boolean).join(' · ')));
+  const acts = el('div', 'acts');
+  const ask = el('button', 'btn', 'Ask about it in the chat'); ask.type = 'button';
+  ask.onclick = () => { show('term'); $('in').value = `Use 0n3 to read where we left off on "${p.name}", then tell me in a few lines where it stands and what is next.`; grow(); $('in').focus(); };
+  const edit = el('button', 'btn', 'Open in 0n3'); edit.type = 'button'; edit.title = 'Where we left off, on 0n3.app, inside this window'; edit.onclick = () => show('leftoff');
+  acts.append(ask, edit); det.append(acts);
+  const grp = (title, ...nodes) => { const g = el('div', 'grp'); g.append(el('h3', null, title), ...nodes); det.append(g); };
+  if (p.sessions.length) grp('Sessions on it', el('div', 'l', p.sessions.join(' · ')));
+  if (p.here.length) {
+    const l = el('div', 'slist');
+    for (const c of p.here.slice(0, 8)) { const b = el('button', 'pi'); b.type = 'button'; b.append(el('b', null, c.title || 'A conversation'), el('small', null, SV.agoText(c.at, now))); b.onclick = () => openConvo(c.id).then(() => show('term')); l.append(b); }
+    grp('Conversations on this computer', l);
+  }
+  const body = el('pre', 'pbody', p.page ? 'Reading the page…' : 'No where-we-left-off page for this project yet. Ask the chat to write one when you stop work on it.');
+  grp(p.page && p.page.updated_by ? `Where we left off · by ${p.page.updated_by}` : 'Where we left off', body);
+  if (p.page) {
+    const key = SV.nameKey(p.name); const have = projPages[key];
+    const fill = (r) => { body.textContent = r && r.ok ? (r.page.body || '(empty page)') : `The page could not be read: ${(r && r.error) || 'no answer'}`; };
+    if (have && have.at === p.page.updated_at) fill(have.r);
+    else S.page(p.name).then((r) => { projPages[key] = { at: p.page.updated_at, r }; fill(r); }, (e) => fill({ ok: false, error: e.message }));
+  }
+  return det;
+}
+
 
 // ── WHICH AI ANSWERS ──────────────────────────────────────────────────────────────────────────────────────────────────
 // 0.8.0 (Mike 2026-11-25): every name is a button that WORKS. An AI that is not on this computer is installed and signed in
@@ -264,7 +415,8 @@ async function whichAis() {
   paintInfo(i);
   $('cwd').textContent = home(i.cwd, homeDir);
   renderCmds(); renderQuick(); $('in').focus();
-  try { if (localStorage.getItem('0n3.hist') === '1') histOpen(true); } catch (e) { /* */ }
+  try { if (!FULL && localStorage.getItem('0n3.hist') === '1') histOpen(true); } catch (e) { /* */ }
+  if (FULL && A) A.updateState().then((st) => { $('rver').textContent = `0n3 ${(st && st.current) || ''}`; }).catch(() => {});
 })();
 
 // ── UPDATE NOW (0.7.0) ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -312,12 +464,53 @@ function renderSet() {
   const ic = Object.entries(LK.ICONS).map(([id, c]) => `<button class="ic" data-icon="${id}" title="Use ${esc(c.name)} as the corner button"><i>${LK.icon(id) || '<img src="assets/bubble.png" alt="">'}</i>${esc(c.name)}</button>`).join('');
   $('set').innerHTML = `<div class="grp"><h3>Color theme</h3><p>The colors of this window and of the corner button.</p><div class="themes">${th}</div></div>`
     + `<div class="grp"><h3>Corner icon</h3><p>The round button that stays on top of your screen.</p><div class="icons">${ic}</div></div>`
+    + `<div class="grp"><h3>Keep 0n3 handy</h3><p>Where 0n3 lives on this computer. 0n3 asked once when it was new; change any answer here.</p><div id="keep" class="keeps"></div></div>`
     + `<div class="grp"><h3>This app</h3><div class="row"><div class="grow"><b id="ver">0n3</b><small id="verNote">&nbsp;</small></div><button class="btn" id="chk" type="button">Check for updates</button></div></div>`;
   $('set').querySelectorAll('.th').forEach((b) => (b.onclick = () => setLook({ theme: b.dataset.theme })));
   $('set').querySelectorAll('.ic').forEach((b) => (b.onclick = () => setLook({ icon: b.dataset.icon })));
   $('chk').onclick = async () => { if (!A) return; const b = $('chk'); b.disabled = true; $('verNote').textContent = 'Checking…'; try { sayVersion(await A.updateCheck()); } catch (e) { $('verNote').textContent = `Could not check for a new version: ${e.message}`; } b.disabled = false; };
   markLook();
   if (A) A.updateState().then(sayVersion).catch(() => {});
+  paintKeep();
+}
+
+// ── KEEP 0n3 HANDY (0.12.0, keep.mjs in main): each answer from the first-run questions, and what is true now ────────────
+let keepBusyUi = false;
+async function paintKeep() {
+  const box = $('keep'); if (!box) return;
+  if (!K) { box.replaceChildren(el('div', 'note', 'Needs the newest 0n3. Restart the app.')); return; }
+  const v = await K.state().catch(() => null); if (!v) return;
+  const ans = (id) => (v.answers && v.answers[id] && v.answers[id].answer) || null;
+  const row = (title, text, buttons) => {
+    const r = el('div', 'row'); const g = el('div', 'grow'); g.append(el('b', null, title), el('small', null, text)); r.append(g);
+    for (const [label, fn] of buttons) {
+      const b = el('button', 'btn', label); b.type = 'button';
+      b.onclick = async () => { if (keepBusyUi) return; keepBusyUi = true; b.disabled = true; try { await fn(); } catch (e) { /* main logs it */ } keepBusyUi = false; paintKeep(); };
+      r.append(b);
+    }
+    return r;
+  };
+  const rows = [];
+  // "on" only when it really is: while macOS waits for the person's OK in Login Items it says so and offers Turn on again
+  const loginOn = !!(v.login.on && !v.login.waiting);
+  const login = row('Open at login', v.login.text, [[loginOn ? 'Turn off' : 'Turn on', () => K.set('login', loginOn ? 'no' : 'yes')]]);
+  if (v.platform === 'darwin') {
+    rows.push(row('Applications folder', v.inApplications ? '0n3 is in your Applications folder.' : v.packaged ? '0n3 is running from where it was downloaded. In Applications it stays on this Mac, opens from Launchpad and can update itself. Moving restarts 0n3 once.' : 'Running from its source folder: nothing to move.', v.inApplications || !v.packaged ? [] : [['Move to Applications', () => K.set('move', 'yes')]]));
+    rows.push(login);
+    const dockYes = ans('dock') === 'yes';
+    const trade = v.dock && v.dock.tradeoff ? ` ${v.dock.tradeoff}` : '';
+    rows.push(row('Dock', dockYes ? `0n3 is in your Dock. ${v.dock.how}${trade}` : v.dock && v.dock.shown ? `In the Dock while the full window is open. Choose Show in the Dock to keep it there.${trade}` : `Not in the Dock: 0n3 lives in the corner button and the menu bar.${trade}`, [[dockYes ? 'Take it out of the Dock' : 'Show in the Dock', () => K.set('dock', dockYes ? 'no' : 'yes')]]));
+  } else if (v.platform === 'win32') {
+    rows.push(login);
+    const has = !!(v.shortcut && v.shortcut.exists);
+    rows.push(row('Desktop shortcut', has ? 'A 0n3 shortcut is on your desktop.' : 'No desktop shortcut. 0n3 is in the Start menu either way.', [[has ? 'Remove the shortcut' : 'Add the shortcut', () => K.set('shortcut', has ? 'no' : 'yes')]]));
+    rows.push(row('Taskbar', v.taskbar, []));
+  } else rows.push(el('div', 'note', 'Nothing to set on this computer.'));
+  const said = Object.entries(v.questions || {}).map(([id, q]) => { const a = v.answers && v.answers[id]; return a ? `${q} ${a.answer === 'yes' ? 'Yes' : a.answer === 'no' ? 'No' : 'Shown'}${a.how === 'already' ? ' (already so)' : a.how === 'settings' ? ' (changed here)' : ''}` : null; }).filter(Boolean);
+  const foot = el('div', 'row'); const fg = el('div', 'grow'); fg.append(el('b', null, 'Your answers'), el('small', null, said.length ? said.join(' · ') : 'Not asked yet. 0n3 asks once, one question at a time, when nothing is running.'));
+  const again = el('button', 'btn', 'Ask me these questions again'); again.type = 'button'; again.onclick = async () => { again.disabled = true; await K.set('again', 'yes').catch(() => null); paintKeep(); };
+  foot.append(fg, again); rows.push(foot);
+  box.replaceChildren(...rows);
 }
 renderSet();
 if (KL) {
