@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import os from 'node:os';
-import { GeminiEngine, CodexEngine, BotEngine, ownAccountHint } from './engines.mjs';
+import { GeminiEngine, CodexEngine, BotEngine, ownAccountHint, outOf } from './engines.mjs';
 import * as ai from './ai-setup.mjs';
 
 const HOME = os.homedir();
@@ -54,7 +54,10 @@ export function stepLabel(name, input = {}) {
 }
 
 export class TermSession {
-  constructor(emit) {
+  constructor(out) {
+    // Every event of a turn passes heard(), which hands the message to the next AI when this one is out (see there).
+    const emit = (o) => this.heard(o);
+    this.out = out; this.turn = null; this.said = []; this.resting = {};
     this.emit = emit; this.p = null; this.cwd = WORKSPACE; this.started = false; this.sid = null; this.busy = false; this.buf = ''; this.t0 = 0; this.blocks = {}; this.sh = null;
     // which AI answers: claude (this class), gemini or codex (engines.mjs). Default = the desk's chosen AI, else the first installed.
     this.alt = { gemini: new GeminiEngine(emit), codex: new CodexEngine(emit), bot: new BotEngine(emit) };
@@ -62,11 +65,49 @@ export class TermSession {
     // Which AI answers: whichever is really on this computer; none yet = the 0n3 Bot, which needs nothing installed.
     this.engine = ai.pickEngine({ deskAgent: desk().agent, have: this.installed() });
   }
+  /**
+   * AN AI THAT IS OUT HANDS OVER BY ITSELF. Claude, ChatGPT, Gemini, then the 0n3 Bot (the person's AIs on 0n3 itself, which
+   * needs nothing on this computer): the first that is here, not resting and not tried for this message gets it, with
+   * the last of the conversation, because each AI only remembers its own. One line on the screen says who took over and why.
+   * The person's pick is kept: the AI that ran out rests an hour, and their next message after that goes back to it.
+   */
+  heard(o) {
+    const t = this.turn;
+    if (o.t === 'turn') { if (t?.handing) { t.handing = false; return; } this.turn = { msg: o.s, tried: [], text: '', steps: 0 }; return this.out(o); }
+    if (t && o.t === 'text') t.text += o.s; else if (t && o.t === 'step') t.steps += 1; else if (t && o.t === 'error') t.err = o.s;
+    if (o.t === 'reset') { this.turn = null; this.said = []; this.home = null; }
+    if (o.t !== 'done' || !t) return this.out(o);
+    const why = o.stopped ? null : outOf(o.error || (!t.text ? t.err : ''));
+    if (!why) { if (!o.error && !o.stopped) this.said = [...this.said, { me: t.msg, ai: t.text }].slice(-6); this.turn = null; return this.out(o); }
+    const from = this.engine; t.tried.push(from); this.resting[from] = Date.now() + 3_600_000;
+    const next = this.nextAi(t.tried);
+    if (!next) { this.turn = null; return this.out(o); }
+    const reason = why === 'limit' ? `${NAMES[from]} is out for now (${short(o.error || t.err, 140)})` : `${NAMES[from]} needs you to sign in again`;
+    this.out({ t: 'note', s: `${reason}. ${NAMES[next]} is taking over.${next === 'bot' ? ' It reaches your apps, not the files on this computer.' : ''}` });
+    const begun = t.steps ? `\n\n${NAMES[from]} had already started on this (${t.steps} steps) before it ran out. Check what is done before doing anything again.${t.text ? ` Its last words: ${t.text.slice(-1500)}` : ''}` : '';
+    const past = this.said.map((x) => `Me: ${x.me.slice(0, 1500)}\nAI: ${x.ai.slice(-1500)}`).join('\n\n');
+    const msg = `${past ? `Our conversation so far, with another AI:\n\n${past}\n\nNow: ` : ''}${t.msg}${begun}`;
+    t.text = ''; t.err = null; t.steps = 0;
+    if (!this.home) this.home = { engine: from, sid: from === 'claude' ? this.sid : null };
+    setTimeout(() => { // after the AI that ran out has finished closing
+      if (this.turn !== t) return; // Stop or New was pressed in between
+      this.swap(next); t.handing = true; mkdirSync(this.cwd, { recursive: true });
+      if (next === 'bot') { // the Bot takes the past as real history (its message is cut at 8,000 characters)
+        this.alt.bot.history = this.said.flatMap((x) => [{ role: 'user', content: x.me.slice(0, 4000) }, { role: 'assistant', content: x.ai.slice(0, 4000) || '(no words)' }]);
+        this.alt.bot.send(`${t.msg}${begun}`, this.cwd);
+      } else if (next === 'claude') this.send(msg); else this.alt[next].send(msg, this.cwd);
+    }, 50);
+  }
+  nextAi(tried) { const have = this.installed(); return ['claude', 'codex', 'gemini', 'bot'].find((k) => !tried.includes(k) && !(this.resting[k] > Date.now()) && (k === 'bot' ? !!desk().token : have[k])) || null; }
+  /** Change who answers without it counting as the person's choice (setEngine is that), and without touching the Jobs helper. */
+  swap(name, sid = null) { this.kill(); this.alt.bot.skipFirst = name === 'bot'; this.engine = name; this.sid = sid; this.started = !!sid; this.claudeEnv = null; this.out({ t: 'engine', engine: name }); }
+  /** A new message after the rest is over goes back to the AI the person picked, in the conversation it had. */
+  goHome() { const h = this.home; if (!h || this.resting[h.engine] > Date.now()) return; this.home = null; if (this.engine !== h.engine && this.installed()[h.engine]) this.swap(h.engine, h.sid); }
   installed() { return ai.installed(aiCtx); }
   /** `byPerson`: they clicked it. The app's own automatic switches never override a person's pick. */
   setEngine(name, byPerson = true) {
     if (!['claude', 'gemini', 'codex', 'bot'].includes(name)) return this.info();
-    if (byPerson) this.picked = true;
+    if (byPerson) { this.picked = true; this.home = null; delete this.resting[name]; this.alt.bot.skipFirst = false; }
     if (name === this.engine) return this.info();
     this.stop(); this.kill(); for (const e of Object.values(this.alt)) e.kill();
     this.engine = name; this.started = false; this.sid = null; this.claudeEnv = null; this.emit({ t: 'engine', engine: name });
@@ -152,6 +193,7 @@ export class TermSession {
   send(text) {
     const msg = String(text || '').trim(); if (!msg) return false;
     if (msg.startsWith('$')) return this.shell(msg.replace(/^\$\s*/, ''));
+    if (!this.turn) this.goHome();
     // The chosen AI is not on this computer (a first run, or it was removed): set it up, then say the message.
     if (this.engine !== 'bot' && !ai.resolve(this.engine, aiCtx)) { const k = this.engine; this.setup(k, { switchTo: true }).then((r) => { if (r.ok && this.engine === k) this.send(msg); }); return true; }
     if (this.engine !== 'claude') { mkdirSync(this.cwd, { recursive: true }); this.alt[this.engine].send(msg, this.cwd); return true; }
@@ -177,13 +219,13 @@ export class TermSession {
     this.sh.on('close', (code) => { this.sh = null; this.emit({ t: 'shelldone', code, ms: Date.now() - t0 }); });
     return true;
   }
-  stop() { if (this.sh) { try { this.sh.kill(); } catch { /* */ } } if (this.busy) this.kill(); for (const e of Object.values(this.alt)) e.stop(); return true; }
+  stop() { if (this.turn && this.idle) { this.turn = null; this.out({ t: 'done', ms: 0, stopped: true }); } if (this.sh) { try { this.sh.kill(); } catch { /* */ } } if (this.busy) this.kill(); for (const e of Object.values(this.alt)) e.stop(); return true; }
   reset() { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.sid = null; this.emit({ t: 'reset' }); return true; }
   /** Switch to a kept conversation (history.mjs): stop what runs, then take its AI, folder and Claude session (resumed on the
    *  next message). No 'reset' event: main loads the kept screen into TermLog itself. */
   open(o) { this.kill(); for (const e of Object.values(this.alt)) e.reset(); this.started = false; this.sid = null; this.restore(o || {}); return this.info(); }
   /** What a restart of the app needs to carry the conversation over (an update, or a live edit of the app's own code). */
-  snapshot() { return { sid: this.sid, cwd: this.cwd, engine: this.engine, picked: this.picked, started: this.started }; }
+  snapshot() { const h = this.home; return { sid: h ? h.sid : this.sid, cwd: this.cwd, engine: h ? h.engine : this.engine, picked: this.picked, started: this.started }; }
   restore(o) {
     if (!o || typeof o !== 'object') return false;
     if (typeof o.cwd === 'string' && existsSync(o.cwd)) this.cwd = o.cwd;

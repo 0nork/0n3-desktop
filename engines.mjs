@@ -32,6 +32,18 @@ const short = (s, n = 160) => { s = String(s || '').replace(/\s+/g, ' ').trim();
 const WHO = { codex: 'ChatGPT', gemini: 'Gemini', claude: 'Claude' };
 /** The key connected on 0n3 was refused or is out of credit: the way out is the person's own account, one click away. */
 export const ownAccountHint = (engine) => `Open Commands and press "Sign in to ${WHO[engine] || 'your AI'} with my account" to use your own ${engine === 'codex' ? 'ChatGPT' : engine === 'gemini' ? 'Google' : 'Claude'} sign-in instead.`;
+/**
+ * WHEN THE NEXT AI SHOULD ANSWER (Mike 2026-12-16: "When we have a limit reached, why didn't you switch automatically to using a
+ * different AI?"). 'limit' = a plan limit or no credit left, 'signin' = this AI's sign-in is dead. Anything else (a wrong
+ * command, no internet, Stop) is the person's to see: another AI would not fix it, or would do the work twice.
+ * Read from each AI's raw words and from friendly()'s sentences.
+ */
+export function outOf(error) {
+  const s = String(error || '');
+  if (/hit your .{0,30}limit|usage limit|limit reached|out of usage credits|credits are (used up|depleted)|no credit left|credit balance is too low|quota|RESOURCE_EXHAUSTED|rate limit|\b(402|429)\b/i.test(s)) return 'limit';
+  if (/needs you to sign in again|key connected on 0n3 was refused|refresh token|could not be refreshed|not logged in|\/login/i.test(s)) return 'signin';
+  return null;
+}
 export function friendly(engine, raw) {
   const s = String(raw || '');
   if (/invalid api key|API key not valid|Fix external API key|incorrect api key|API_KEY_INVALID/i.test(s)) return `The ${WHO[engine] || 'AI'} key connected on 0n3 was refused, so 0n3 stopped using it. ${ownAccountHint(engine)}`;
@@ -151,7 +163,7 @@ export class CodexEngine {
  * It cannot touch files on this computer; it says so when asked to.
  */
 export class BotEngine {
-  constructor(emit) { this.emit = emit; this.busy = false; this.history = []; this.ctl = null; this.t0 = 0; }
+  constructor(emit) { this.emit = emit; this.busy = false; this.history = []; this.ctl = null; this.t0 = 0; this.skipFirst = false; /* true after a hand-over: the AI first in line is the one that ran out */ }
   async send(msg) {
     if (this.busy) { this.emit({ t: 'error', s: 'Still working on the last one. Press Stop, or wait a moment.' }); return false; }
     const c = desk(); this.busy = true; this.t0 = Date.now(); this.emit({ t: 'turn', s: msg });
@@ -159,7 +171,7 @@ export class BotEngine {
     if (!c.token) { done('Sign in to 0n3 first: open "Jobs & phone" above and sign in. Then come back here.'); return false; }
     this.ctl = new AbortController();
     try {
-      const r = await fetch(`${base()}/api/bot/chat`, { method: 'POST', signal: this.ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c.token}`, 'X-0n3-Client': '0n3-desktop' }, body: JSON.stringify({ message: msg, history: this.history }) }); // the Bot is this app: one Desktop app session on 0n3
+      const r = await fetch(`${base()}/api/bot/chat`, { method: 'POST', signal: this.ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c.token}`, 'X-0n3-Client': '0n3-desktop' }, body: JSON.stringify({ message: msg, history: this.history, ...(this.skipFirst ? { skipFirst: true } : {}) }) }); // the Bot is this app: one Desktop app session on 0n3
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d.ok === false) { done(botError(d, r.status)); return false; }
       this.emit({ t: 'ready', model: `${d.bot || '0n3 Bot'}${d.provider ? ` · ${d.provider}` : ''}`, tools: null, mcp: ['0n3:connected'] });
