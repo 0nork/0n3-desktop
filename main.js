@@ -426,6 +426,11 @@ async function installUpdate() {
   try {
     updSay({ t: 'progress', pct: 0, text: `Downloading 0n3 ${upd.version}…` });
     const file = await updater.download(upd.asset, tmp, ({ pct, got, total }) => updSay({ t: 'progress', pct: Math.round(pct * 0.9), text: `Downloading 0n3 ${upd.version}… ${pct}%${total ? ` of ${Math.round(total / 1048576)} MB` : ''}`, got }));
+    // 0.12.1: the download is what the release's checksums file says (signed, once a release key is pinned), or nothing changes
+    updSay({ t: 'progress', pct: 91, text: 'Checking the download…' });
+    const checked = await updater.verifyDownload({ file, asset: upd.asset, version: upd.version, sums: upd.sums });
+    for (const w of checked.warnings) log(`update ${upd.version}: ${w}`);
+    log(`update ${upd.version}: download ${checked.checked ? `matches ${updater.CHECKSUMS_ASSET}${checked.signed ? ', signed by a pinned release key' : ' (NOT signed)'}` : 'checked by size only'}`);
     updSay({ t: 'progress', pct: 93, text: 'Installing…' });
     const r = await updater.install({ file, version: upd.version, target, tmp });
     saveResume(`0n3 was updated to ${upd.version}. The conversation carried over.`);
@@ -888,6 +893,7 @@ app.whenReady().then(async () => {
   // Windows: the installer's id first, before anything reads or writes the login item (its run-key name) or a window groups
   if (process.platform === 'win32') try { app.setAppUserModelId(keep.APP_ID); } catch { /* */ }
   dockPolicy(); // macOS: hidden unless the person chose the Dock (keep.mjs); the corner button and the menu bar are home
+  if (!updater.updatesSigned()) { log(updater.UNSIGNED_UPDATES); try { process.stdout.write(`${updater.UNSIGNED_UPDATES}\n`); } catch { /* no console */ } }
   const version = app.getVersion(); const fresh = lastRunVersion() !== version; const t0 = Date.now();
   const title = fresh ? `Installing 0n3 ${version}` : 'Starting 0n3';
   // ON3_SPLASH_SHOT=<dir>: prove the start screen and nothing else — no tray, no bubble, no agent. Captures each step, quits.
