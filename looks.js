@@ -4,7 +4,11 @@
 // (~/.0n/desk/look.json) and sent to both windows; localStorage only holds a copy so the first paint is already right.
 (() => {
   // bg = the window, rgb = the accent, rgb2 = the second glow behind the glass, deep = the accent's dark partner.
+  // 0.13.0 (Mike 2026-12-31: "the same style as some of the new designs"): `light` is 0n3.app's own look (a near-white page,
+  // white cards, near-black ink and buttons, the green as the accent) and is the default. A light theme says `light: true`
+  // and gives its own `neon`: the bright green is unreadable as text on white, so text and icons use the deep green.
   const THEMES = {
+    light: { name: '0n3 Light', bg: '#fafafa', rgb: '126,217,87', rgb2: '31,181,160', deep: '#2f6b16', mut: '#6b6b6b', neon: '#408b1f', light: true },
     green: { name: '0n3 Green', bg: '#0a0d0a', rgb: '126,217,87', rgb2: '31,181,160', deep: '#408b1f', mut: '#93a093' },
     ember: { name: 'Ember', bg: '#0f0b09', rgb: '255,107,53', rgb2: '255,179,71', deep: '#b8431a', mut: '#a39a94' },
     ocean: { name: 'Ocean', bg: '#070c12', rgb: '56,189,248', rgb2: '99,102,241', deep: '#0b78b8', mut: '#8f9bab' },
@@ -26,7 +30,7 @@
     robot: { name: 'Robot', svg: `<rect ${S} x="4.500" y="8" width="15" height="11" rx="3.200"/><path ${S} d="M12 8V4.800M9.300 13.200v1.100M14.700 13.200v1.100M2.500 12.500v3M21.500 12.500v3"/><circle cx="12" cy="3.600" r="1.400" fill="currentColor"/>` },
     hex: { name: 'Hex', svg: `<path ${S} d="M12 2.500l8.200 4.750v9.500L12 21.500l-8.200-4.750v-9.500z"/><circle cx="12" cy="12" r="2.600" fill="currentColor"/>` },
   };
-  const DEFAULT = { theme: 'green', icon: 'grid' };
+  const DEFAULT = { theme: 'light', icon: 'grid' };
   const KEY = '0n3.look';
   const clean = (o) => ({ theme: THEMES[o && o.theme] ? o.theme : DEFAULT.theme, icon: ICONS[o && o.icon] ? o.icon : DEFAULT.icon });
   const read = () => { try { return clean(JSON.parse(localStorage.getItem(KEY) || 'null')); } catch (e) { return { ...DEFAULT }; } };
@@ -35,14 +39,14 @@
   function apply(o) {
     const look = clean(o); const t = THEMES[look.theme]; const r = document.documentElement.style;
     r.setProperty('--bg', t.bg); r.setProperty('--rgb', t.rgb); r.setProperty('--rgb2', t.rgb2);
-    r.setProperty('--neon', hex(t.rgb)); r.setProperty('--deep', t.deep); r.setProperty('--mut', t.mut);
-    document.documentElement.dataset.theme = look.theme;
+    r.setProperty('--neon', t.neon || hex(t.rgb)); r.setProperty('--deep', t.deep); r.setProperty('--mut', t.mut);
+    document.documentElement.dataset.theme = look.theme; document.documentElement.dataset.mode = t.light ? 'light' : 'dark';
     try { localStorage.setItem(KEY, JSON.stringify(look)); } catch (e) { /* a private window: the main process still has it */ }
     return look;
   }
   const icon = (id) => (ICONS[id] && ICONS[id].svg ? `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[id].svg}</svg>` : '');
   /** The small picture of a theme on its Settings card: the same two glows the window gets. */
-  const preview = (id) => { const t = THEMES[id]; return `background:radial-gradient(90% 120% at 0% 0%,rgba(${t.rgb},.55),transparent 60%),radial-gradient(90% 120% at 100% 100%,rgba(${t.rgb2},.45),transparent 62%),${t.bg}`; };
+  const preview = (id) => { const t = THEMES[id]; if (t.light) return `background:linear-gradient(180deg,#fff,#fff) 10px 10px / 46% 12px no-repeat,linear-gradient(180deg,#171717,#171717) calc(100% - 10px) calc(100% - 10px) / 34% 12px no-repeat,radial-gradient(90% 120% at 0% 0%,rgba(${t.rgb},.35),transparent 60%),${t.bg}`; return `background:radial-gradient(90% 120% at 0% 0%,rgba(${t.rgb},.55),transparent 60%),radial-gradient(90% 120% at 100% 100%,rgba(${t.rgb2},.45),transparent 62%),${t.bg}`; };
   window.LOOKS = { THEMES, ICONS, DEFAULT, clean, read, apply, icon, preview, hex };
   apply(read());
 })();

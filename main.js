@@ -451,7 +451,7 @@ function makeBubble() {
   bubble.on('closed', () => { bubble = null; });
 }
 function makePanel() {
-  panel = new BrowserWindow({ width: PANEL.w, height: PANEL.h, minWidth: 340, minHeight: 420, frame: false, alwaysOnTop: true, resizable: true, skipTaskbar: true, show: false, backgroundColor: '#0c0e0c', webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
+  panel = new BrowserWindow({ width: PANEL.w, height: PANEL.h, minWidth: 340, minHeight: 420, frame: false, alwaysOnTop: true, resizable: true, skipTaskbar: true, show: false, backgroundColor: winBg(), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
   panel.setAlwaysOnTop(true, 'floating'); panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   panel.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   // the panel shows only 0n3 pages; a link elsewhere opens in the person's browser
@@ -657,7 +657,7 @@ async function keepSet(id, value) {
 const WEB_PAGES = { chat: '/chat?embed=1', leftoff: '/left-off?embed=1' };
 function makeFull() {
   const { workArea } = screen.getPrimaryDisplay(); const w = Math.min(1320, workArea.width - 60); const h = Math.min(880, workArea.height - 40);
-  fullWin = new BrowserWindow({ width: w, height: h, x: Math.round(workArea.x + (workArea.width - w) / 2), y: Math.round(workArea.y + (workArea.height - h) / 2), minWidth: 820, minHeight: 540, show: false, title: '0n3', backgroundColor: '#0a0d0a', fullscreenable: true, ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } } : { autoHideMenuBar: true }), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
+  fullWin = new BrowserWindow({ width: w, height: h, x: Math.round(workArea.x + (workArea.width - w) / 2), y: Math.round(workArea.y + (workArea.height - h) / 2), minWidth: 820, minHeight: 540, show: false, title: '0n3', backgroundColor: winBg(), fullscreenable: true, ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } } : { autoHideMenuBar: true }), webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
   const win = fullWin;
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e, url) => { if (isAppUrl(url)) return; e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); });
@@ -685,7 +685,7 @@ function fullWeb(o) {
   if (!page) { if (fullView) fullView.setVisible(false); fullViewOn = false; return true; }
   if (!fullView) {
     fullView = new WebContentsView({ webPreferences: { preload: VIEW_PRELOAD, contextIsolation: true, sandbox: true, nodeIntegration: false } });
-    fullView.setBackgroundColor('#0a0d0a');
+    fullView.setBackgroundColor(winBg());
     const wc = fullView.webContents; const ours = (u) => { try { return new URL(u).origin === new URL(ON3).origin; } catch { return false; } };
     wc.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
     wc.on('will-navigate', (e, url) => { if (ours(url)) return; e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); });
@@ -814,15 +814,24 @@ ipcMain.handle('panel:mini', (e, what) => (fromOurPage(e) && e.sender === panel?
 // (~/.0n/desk/look.json) and handed to the two windows. Only the app's own Settings may change it.
 const LOOK_FILE = process.env.ON3_LOOK_FILE || join(HOME, '.0n', 'desk', 'look.json');
 const lookId = (s, d) => (typeof s === 'string' && /^[a-z0-9-]{1,24}$/.test(s) ? s : d);
-const cleanLook = (o) => ({ theme: lookId(o?.theme, 'green'), icon: lookId(o?.icon, 'grid') });
-let look = (() => { try { return cleanLook(JSON.parse(readFileSync(LOOK_FILE, 'utf8'))); } catch { return cleanLook(null); } })();
+const cleanLook = (o) => ({ theme: lookId(o?.theme, 'light'), icon: lookId(o?.icon, 'grid') });
+// 0.13.0: the light look is the new default. A choice saved before it existed (no `v`) moves to it ONCE and keeps its icon;
+// after that the file carries v 2 and whatever the person picks in Settings (any dark theme included) is kept.
+const LOOK_V = 2;
+const saveLook = () => { mkdirSync(dirname(LOOK_FILE), { recursive: true }); writeFileSync(LOOK_FILE, JSON.stringify({ ...look, v: LOOK_V })); };
+let look = (() => { try { const raw = JSON.parse(readFileSync(LOOK_FILE, 'utf8')); return cleanLook(raw?.v >= LOOK_V ? raw : { ...raw, theme: 'light' }); } catch { return cleanLook(null); } })();
+try { if (!(JSON.parse(readFileSync(LOOK_FILE, 'utf8'))?.v >= LOOK_V)) saveLook(); } catch { /* no file yet: written on the first choice */ }
+// The colour a window shows before its page has painted, so a light look never flashes black (and a dark one never white).
+const LIGHT_THEMES = new Set(['light']);
+const winBg = () => (LIGHT_THEMES.has(look.theme) ? '#fafafa' : '#0a0d0a');
 ipcMain.handle('look:get', (e) => (fromApp(e) || e.sender === bubble?.webContents ? look : null));
 ipcMain.handle('look:set', (e, o) => {
   if (!fromApp(e)) return null;
   look = cleanLook(o);
-  try { mkdirSync(dirname(LOOK_FILE), { recursive: true }); writeFileSync(LOOK_FILE, JSON.stringify(look)); } catch (err) { log(`look not saved: ${err.message}`); return null; }
+  try { saveLook(); } catch (err) { log(`look not saved: ${err.message}`); return null; }
   try { if (bubble && !bubble.isDestroyed()) bubble.webContents.send('look', look); } catch { /* closing */ }
   toApp('look', look); // the other app window (small or full) changes with it
+  for (const w of [panel, fullWin]) { try { if (w && !w.isDestroyed()) w.setBackgroundColor(winBg()); } catch { /* closing */ } }
   return look;
 });
 ipcMain.handle('update:state', (e) => (fromApp(e) ? updView() : null));

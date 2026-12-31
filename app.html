@@ -33,7 +33,7 @@ body.mini>*:not(.top){display:none!important}body.mini .top{border-bottom:0;flex
 .tab svg{width:16px;height:16px;flex:none}.tab:hover{color:var(--ink)}
 .tab.on{color:var(--ink);background:var(--glass2);border-color:var(--line2);box-shadow:var(--hi),0 4px 14px rgba(0,0,0,.3)}.tab.on svg{color:var(--neon)}
 .tab.ico{padding:8px}
-@media(max-width:509px){.seg .tab span{display:none}.seg .tab{padding:8px 12px}} /* four tabs + the gear fit on one line from 510 px */
+@media(max-width:559px){.seg .tab span{display:none}.seg .tab{padding:8px 12px}} /* four tabs + the gear fit on one line from 560 px (measured 0.13.0: at 520 the gear wrapped) */
 .pane{flex:1;min-height:0;display:none;flex-direction:column}.pane.on{display:flex}
 /* terminal */
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px 9px;border-bottom:1px solid var(--line);font:12px var(--mono);color:var(--mut)}
@@ -174,6 +174,54 @@ body.full .nav{display:none}
 body.full .pane{grid-column:2;grid-row:2}
 body.full #sess,body.full #proj,body.full #cmds,body.full #set{padding:22px 26px}
 body.full .empty{max-width:520px}
+
+/* THE LIGHT LOOK (0.13.0, Mike 2026-12-31: "the same style as some of the new designs"). The theme `light` in looks.js sets
+   data-mode=light; this block re-points the tokens to 0n3.app's own (web/src: page #fafafa, white cards with a hairline,
+   ink #171717, black pill buttons with the green glow, Inter) and fixes the few rules that were written for a dark window.
+   The rail of the full window stays black, exactly as on 0n3.app. Dark themes are untouched. */
+html[data-mode=light]{--ink:#171717;--on:#fff;--bad:#dc2626;--line:#ececec;--line2:#d4d4d4;--glass:#fff;--glass2:#fff;--well:#f4f4f2;--hi:0 1px 2px rgba(0,0,0,.04);--acc:#171717;
+--glow:0 0 0 1px rgba(var(--rgb),.5),0 8px 24px -8px rgba(var(--rgb),.6);--lift:0 24px 60px -28px rgba(0,0,0,.2)}
+html[data-mode=light] body{font-family:Inter,-apple-system,system-ui,sans-serif;background:radial-gradient(90% 55% at 0% 0%,rgba(var(--rgb),.1),transparent 60%),var(--bg)}
+html[data-mode=light] .top{background:#fff;box-shadow:none}
+html[data-mode=light] .top img,html[data-mode=light] #updov img{content:url(assets/logo-dark.png)}
+html[data-mode=light] .x:hover{background:rgba(0,0,0,.06)}
+html[data-mode=light] .seg{background:#f0f0ee;box-shadow:none;border-radius:999px}
+html[data-mode=light] .tab{border-radius:999px}
+html[data-mode=light] .tab.on{background:#fff;border-color:#e5e5e5;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+html[data-mode=light] .bar{background:#fff;font-family:inherit;font-size:12.5px}html[data-mode=light] .bar .cwd{font-family:var(--mono);font-size:12px}
+html[data-mode=light] .bar button,html[data-mode=light] .add button,html[data-mode=light] .btn,html[data-mode=light] #updov .urow button{border-radius:999px;padding:6px 14px;box-shadow:none}
+html[data-mode=light] .add button,html[data-mode=light] .btn{padding:9px 16px}
+html[data-mode=light] .bar button:hover,html[data-mode=light] .btn:hover,html[data-mode=light] .add button:hover{border-color:var(--ink)}
+html[data-mode=light] .me{box-shadow:var(--glow);font-weight:600;border-radius:18px 18px 6px 18px}
+html[data-mode=light] .me.cmd{background:var(--well);border-color:#d9e8d2;box-shadow:none}
+html[data-mode=light] .ai{border-radius:18px 18px 18px 6px;box-shadow:0 12px 30px -24px rgba(0,0,0,.3)}
+html[data-mode=light] .ai .tx b{color:var(--ink)}
+html[data-mode=light] .out,html[data-mode=light] .pbody{color:#333}
+html[data-mode=light] .empty{border-radius:24px;box-shadow:var(--lift);padding:24px 26px}
+html[data-mode=light] .quick button{box-shadow:none}html[data-mode=light] .quick button:hover{border-color:var(--ink)}
+html[data-mode=light] textarea{background:#fff;border-radius:18px;box-shadow:none;font-family:inherit;font-size:14.5px;padding:12px 14px}
+html[data-mode=light] textarea:focus{border-color:var(--ink);box-shadow:0 0 0 3px rgba(var(--rgb),.25)}
+html[data-mode=light] .go,html[data-mode=light] .upd,html[data-mode=light] #hist .hh button:not(.x){border-radius:999px;box-shadow:var(--glow)}
+html[data-mode=light] .go{padding:11px 20px}
+html[data-mode=light] .eng button{box-shadow:none}html[data-mode=light] .eng button.on{box-shadow:var(--glow)}
+html[data-mode=light] .grp h3{font-family:inherit;font-weight:700;font-size:12px;letter-spacing:.06em}
+html[data-mode=light] .cmd,html[data-mode=light] .row,html[data-mode=light] .scard,html[data-mode=light] .th{border-radius:18px}
+html[data-mode=light] .cmd:hover,html[data-mode=light] .th:hover{border-color:#cfcfcf;box-shadow:0 12px 30px -22px rgba(0,0,0,.3)}
+html[data-mode=light] .scard.here{background:#f6fbf4}
+html[data-mode=light] .th i{border-color:rgba(0,0,0,.08);box-shadow:none}
+html[data-mode=light] .ic i{background:#fff;box-shadow:0 6px 16px rgba(0,0,0,.1),0 0 0 2px rgba(0,0,0,.08)}
+html[data-mode=light] .ic.on i{box-shadow:0 6px 18px rgba(var(--rgb),.35),0 0 0 2px var(--neon)}
+html[data-mode=light] ::-webkit-scrollbar-thumb{background:rgba(0,0,0,.18);border:3px solid transparent;background-clip:padding-box}
+html[data-mode=light] #hist{background:#fff;box-shadow:-12px 0 30px rgba(0,0,0,.1)}
+html[data-mode=light] .hi:hover,html[data-mode=light] .pi:hover{background:rgba(0,0,0,.04)}
+html[data-mode=light] .hi.on{background:#f6fbf4}html[data-mode=light] .pi.on{background:rgba(0,0,0,.05)}
+html[data-mode=light] .pill.warn{color:#b45309;border-color:rgba(180,83,9,.4)}
+html[data-mode=light] .pill.off{border-color:rgba(220,38,38,.4)}
+html[data-mode=light] .rdot{background:#c4c4c4}html[data-mode=light] .rail .rdot{background:#4b5550}
+html[data-mode=light] .rdot.on,html[data-mode=light] .rail button.r.on .rdot,html[data-mode=light] .dot.on{background:rgb(var(--rgb));box-shadow:0 0 0 3px rgba(var(--rgb),.22)}
+html[data-mode=light] .rail button.r.on{box-shadow:inset 2px 0 0 rgb(var(--rgb))}html[data-mode=light] .rail .rfoot button:hover{border-color:rgb(var(--rgb))}
+html[data-mode=light] #drop .say{color:#f1f5f1}html[data-mode=light] #drop .say small{color:#93a093}
+html[data-mode=light] #updov .ufill{box-shadow:none}
 </style>
 </head>
 <body>
